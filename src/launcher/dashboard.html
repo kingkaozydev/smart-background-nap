@@ -95,6 +95,9 @@ button{font:inherit}
 .languageGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.locale{min-height:74px;border-radius:12px;border:1px solid #2a405f;background:#0b1728;color:var(--text);padding:12px;text-align:left;cursor:pointer}.locale:hover,.locale.active{border-color:var(--amber);background:rgba(255,166,41,.12)}.locale b{display:block;font-size:15px}.locale span{display:block;margin-top:5px;color:#8fa1b8;font-size:11px;line-height:1.35}
 .infoOverlay{position:fixed;inset:0;z-index:21;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(1,5,10,.66);backdrop-filter:blur(12px)}
 .infoOverlay.open{display:flex}
+#gamePresetOverlay.open{z-index:var(--modal-layer,121)!important}
+#gameModeOverlay.open{z-index:var(--modal-layer,122)!important}
+#energyOverlay.open{z-index:var(--modal-layer,123)!important}
 .infoPanel{width:min(560px,calc(100vw - 48px));border:1px solid rgba(154,114,255,.42);border-radius:18px;background:radial-gradient(circle at 15% 0%,rgba(154,114,255,.20),transparent 38%),linear-gradient(145deg,#101b2c,#08111e);box-shadow:0 28px 80px rgba(0,0,0,.52);padding:20px}
 .infoPanel h2{margin:0;font-size:24px}.infoPanel p{margin:8px 0 14px;color:#a9b8ca;font-size:13px;line-height:1.45}.infoList{display:grid;gap:8px;margin:0 0 16px;padding:0;list-style:none}.infoList li{border:1px solid #223650;border-radius:11px;background:#0a1728;padding:10px;color:#dbe7f6;font-size:12px;line-height:1.35}.infoActions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.infoActions .btn{height:40px}.infoActions .btn.primary{grid-column:auto}.updatePref{display:grid;grid-template-columns:minmax(0,1fr) 168px;gap:12px;align-items:center;border:1px solid #223650;border-radius:12px;background:#0a1728;padding:12px;margin:0 0 14px}.updatePref b{display:block;font-size:14px}.updatePref span{display:block;margin-top:4px;color:#8fa1b8;font-size:11px;line-height:1.35}.updatePref button{height:38px;min-width:168px;border-radius:999px;border:1px solid rgba(154,114,255,.5);background:rgba(154,114,255,.13);color:#efe8ff;font-weight:950;cursor:pointer;display:flex;align-items:center;justify-content:center;white-space:nowrap;line-height:1;padding:0 16px;text-align:center}.updateStatus{border:1px solid #223650;border-radius:11px;background:#091523;padding:11px;color:#dbe7f6;font-size:12px;line-height:1.35;margin-bottom:14px}
 @media(max-width:1320px){.dashboard{grid-template-columns:1fr}.rightCol{grid-template-rows:minmax(320px,420px)}}
@@ -1370,7 +1373,7 @@ body.modal-open .workspace{overflow:hidden!important}
 .gameBody h3,.gameBody p,.gameBody small,.gameMeta span,.gamePresetChip,.gamePresetMeta span,.gamePresetMeta b{white-space:normal!important;overflow:visible!important;text-overflow:clip!important;overflow-wrap:anywhere!important}
 .gamePoster{aspect-ratio:2/3!important}
 .gamePoster img{width:100%!important;height:100%!important;object-fit:cover!important}
-.languageOverlay,.infoOverlay,.energyOverlay,.gameScopedOverlay{position:fixed!important;inset:0!important;z-index:120!important;padding:clamp(10px,2vw,24px)!important;align-items:center!important;justify-content:center!important;overflow:auto!important;overscroll-behavior:contain!important}
+.languageOverlay,.infoOverlay,.energyOverlay,.gameScopedOverlay{position:fixed!important;inset:0!important;z-index:var(--modal-layer,120)!important;padding:clamp(10px,2vw,24px)!important;align-items:center!important;justify-content:center!important;overflow:auto!important;overscroll-behavior:contain!important}
 .languagePanel,.infoPanel,.energyPanel,.gamePresetPanel,.gameModePanel{width:min(100%,calc(100vw - 24px))!important;max-height:calc(100dvh - 24px)!important;overflow:auto!important;overscroll-behavior:contain!important}
 .languagePanel{max-width:760px!important}
 .infoPanel{max-width:620px!important}
@@ -1758,7 +1761,7 @@ body.view-dashboard .commandHero{
 #gamePresetOverlay.open{
   position:fixed!important;
   inset:0!important;
-  z-index:140!important;
+  z-index:var(--modal-layer,140)!important;
   display:flex!important;
   align-items:flex-start!important;
   justify-content:center!important;
@@ -5304,6 +5307,19 @@ body.view-dashboard .primaryRegion>.manager .row.liveRow>.liveDetailsPanel{
 #gamePresetOverlay .gamePresetAppliedNote[hidden]{display:none!important}
 #gamePresetOverlay .gamePresetAppliedNote b{color:#eef6ff!important;font-size:13px!important}
 #gamePresetOverlay .gamePresetAppliedNote span{color:#8fa1b8!important;font-weight:800!important}
+#gamePresetOverlay .gamePresetOperation{display:grid!important;grid-template-columns:auto minmax(0,1fr)!important;gap:14px!important;align-items:start!important;border:1px solid rgba(255,159,28,.22)!important;border-radius:16px!important;background:radial-gradient(circle at 8% 10%,rgba(255,159,28,.13),transparent 28%),linear-gradient(145deg,rgba(14,24,40,.92),rgba(7,13,23,.96))!important;padding:18px!important;color:#dce8f8!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.045)!important}
+#gamePresetOverlay .gamePresetOperationSpinner{width:24px!important;height:24px!important;border-radius:999px!important;border:2px solid rgba(255,159,28,.22)!important;border-top-color:#ff9f1c!important;animation:gamePresetSpin .85s linear infinite!important;margin-top:2px!important}
+#gamePresetOverlay .gamePresetOperationText{display:grid!important;gap:6px!important;min-width:0!important}
+#gamePresetOverlay .gamePresetOperationText b{font-size:16px!important;line-height:1.2!important;color:#fff6e8!important}
+#gamePresetOverlay .gamePresetOperationText p{margin:0!important;color:#aebbd0!important;font-size:12px!important;line-height:1.45!important;max-width:680px!important}
+#gamePresetOverlay .gamePresetOperationSteps{grid-column:1 / -1!important;display:flex!important;gap:7px!important;flex-wrap:wrap!important;margin-top:2px!important}
+#gamePresetOverlay .gamePresetOperationSteps span{display:inline-flex!important;align-items:center!important;min-height:24px!important;border:1px solid rgba(148,166,195,.14)!important;border-radius:999px!important;background:rgba(9,17,30,.58)!important;padding:0 9px!important;color:#b9c7da!important;font-size:10px!important;font-weight:900!important}
+#gamePresetOverlay .gamePresetPanel[data-operation="apply"] .gamePresetFootSummary,#gamePresetOverlay .gamePresetPanel[data-operation="restore"] .gamePresetFootSummary{color:#ffd08a!important}
+#gamePresetOverlay .gamePresetPanel[data-operation="apply"] .gamePresetTechnical,#gamePresetOverlay .gamePresetPanel[data-operation="restore"] .gamePresetTechnical{opacity:.58!important;cursor:not-allowed!important}
+#gamePresetOverlay .gamePresetClose:disabled{opacity:.45!important;cursor:not-allowed!important}
+@keyframes gamePresetSpin{to{transform:rotate(360deg)}}
+@media(max-width:520px){#gamePresetOverlay .gamePresetOperation{grid-template-columns:1fr!important}#gamePresetOverlay .gamePresetOperationSpinner{margin-top:0!important}}
+@media (prefers-reduced-motion:reduce){#gamePresetOverlay .gamePresetOperationSpinner{animation:none!important;border-top-color:rgba(255,159,28,.55)!important}}
 #gamePresetOverlay .gamePresetCompactPreview{display:none!important;color:#7f91aa!important;font-size:10px!important;font-weight:800!important;line-height:1.25!important;min-width:0!important;overflow:hidden!important;text-overflow:ellipsis!important;white-space:nowrap!important}
 @media(max-width:900px),(max-aspect-ratio:4/5){
   #gamePresetOverlay .gamePresetLead{max-height:24dvh!important;gap:9px!important;padding:14px 18px!important}
@@ -6480,7 +6496,20 @@ function focusableElements(root){
     return style.display!=="none" && style.visibility!=="hidden" && rect.width>0 && rect.height>0;
   });
 }
-function openOverlay(id){
+function refreshModalStackLayers(){
+  const openIds=modalStack.filter(id=>$(id)?.classList.contains("open"));
+  MODAL_IDS.forEach(id=>{
+    const el=$(id);
+    if(el){
+      el.style.zIndex="";
+      el.style.removeProperty("--modal-layer");
+    }
+  });
+  openIds.forEach((id,index)=>{
+    const el=$(id);
+    if(el) el.style.setProperty("--modal-layer",String(140+index));
+  });
+}function openOverlay(id){
   const el=$(id);
   if(!el) return;
   if(el.parentElement!==document.body && (el.classList.contains("infoOverlay") || el.classList.contains("languageOverlay") || el.classList.contains("energyOverlay") || el.classList.contains("gameScopedOverlay"))){
@@ -6495,6 +6524,7 @@ function openOverlay(id){
   modalStack.push(id);
   document.body.classList.add("modal-open");
   el.classList.add("open");
+  refreshModalStackLayers();
   window.setTimeout(()=>{
     try{
       const focusable=firstFocusable(el);
@@ -6520,6 +6550,7 @@ function closeOverlay(id){
     document.body.classList.remove("modal-open");
     modalStack=[];
   }
+  refreshModalStackLayers();
   const trigger=modalReturnFocus.get(id);
   modalReturnFocus.delete(id);
   if(trigger && document.contains(trigger)){
@@ -7400,7 +7431,16 @@ function renderPresetOptionList(targetId, items, kind){
     return '<li><label class="gameOptionItem"><input type="checkbox"'+checked+' onchange="toggleGameOption(\''+kind+'\','+index+')"><span>'+esc(item)+'</span></label></li>';
   }).join('') || '<li><label class="gameOptionItem"><input type="checkbox" checked disabled><span>Nenhuma opção adicional para este preset.</span></label></li>';
 }
-function setGamePending(kind,id){ gameActionPending=kind||""; gameActionGameId=id||""; gameActionStartedAt=Date.now(); renderGamePresets(lastState||{}); }
+function setGamePending(kind,id){
+  gameActionPending=kind||"";
+  gameActionGameId=id||"";
+  gameActionStartedAt=Date.now();
+  renderGamePresets(lastState||{});
+  if(selectedGamePreset && (kind==="apply"||kind==="restore") && (!id || String(selectedGamePreset.Id||"")===String(id))){
+    renderGamePresetTabs();
+    updateGamePresetActionState();
+  }
+}
 function clearGamePending(){ gameActionPending=""; gameActionGameId=""; gameActionStartedAt=0; }
 function refreshGameDiscovery(id){ setGamePending("scan",id||""); send("refreshGames",{gameId:id||""}); }
 function selectGameFolder(id){ setGamePending("folder",id||""); send("selectGameFolder",{gameId:id||""}); }
@@ -7411,9 +7451,32 @@ function gamePendingLabel(kind){
   if(kind==="folder") return isPt()?"Abrindo pasta...":"Opening...";
   return "";
 }
+function gamePendingTimeoutMs(kind){ return kind==="apply"||kind==="restore"?60000:9000; }
+function expireGamePendingIfNeeded(){
+  if(gameActionPending && gameActionStartedAt && Date.now()-gameActionStartedAt>gamePendingTimeoutMs(gameActionPending)) clearGamePending();
+}
+function gamePresetOperationKind(){
+  if(!selectedGamePreset) return "";
+  const id=String(selectedGamePreset.Id||"");
+  if((gameActionPending==="apply"||gameActionPending==="restore") && (!gameActionGameId || String(gameActionGameId)===id)) return gameActionPending;
+  return "";
+}
+function reconcileGamePresetPending(items){
+  if(!(gameActionPending==="apply"||gameActionPending==="restore") || !gameActionGameId) return false;
+  const fresh=(Array.isArray(items)?items:[]).find(x=>String(x.Id||"")===String(gameActionGameId));
+  if(!fresh) return false;
+  const done=(gameActionPending==="apply" && gamePresetApplied(fresh)) || (gameActionPending==="restore" && !gamePresetApplied(fresh));
+  const stateText=[statePick(lastState||{},"RunState","runState"),statePick(lastState||{},"Title","title"),statePick(lastState||{},"Detail","detail")].join(" ").toLowerCase();
+  const age=gameActionStartedAt?Date.now()-gameActionStartedAt:0;
+  const failed=age>1200 && !lastState?.Busy && /error|fail|falh|erro/.test(stateText) && /game|jogo|preset|backup|pasta/.test(stateText);
+  if(!done && !failed) return false;
+  clearGamePending();
+  if(selectedGamePreset && String(selectedGamePreset.Id||"")===String(fresh.Id||"")) selectedGamePreset=fresh;
+  return true;
+}
 function renderGamePresets(s){
   const grid=$("gamesGrid"); if(!grid) return;
-  if(gameActionPending && gameActionStartedAt && Date.now()-gameActionStartedAt>9000) clearGamePending();
+  expireGamePendingIfNeeded();
   const items=Array.isArray(s.GamePresets)?s.GamePresets:[];
   if(!items.length){ grid.innerHTML='<div class="gamesNote">Nenhum preset carregado ainda.</div>'; return; }
   grid.innerHTML=items.map(g=>{
@@ -7467,13 +7530,12 @@ function closeGamePreset(){ closeGameModePrompt(); selectedGamePreset=null; sele
 function restoreSelectedGamePreset(){
   const id=selectedGamePreset&&selectedGamePreset.Id?selectedGamePreset.Id:"";
   const files=Number(selectedGamePreset&&selectedGamePreset.BackupFiles||0);
-  if(!id) return;
+  if(!id || gamePresetOperationKind()) return;
   if(files<=0){ window.alert("Nenhum backup válido foi encontrado para esta instalação."); return; }
   const ok=window.confirm("As configurações aplicadas pelo Smart Nap serão removidas e o estado anterior registrado no backup será restaurado.");
   if(!ok) return;
   setGamePending("restore",id);
   send("restoreGamePreset",{gameId:id});
-  closeGamePreset();
 }
 function selectedGamePresetPayload(){
   if(!selectedGamePreset) return null;
@@ -7516,18 +7578,18 @@ function openGameModePrompt(){
 }
 function closeGameModePrompt(){ closeOverlay("gameModeOverlay"); }
 function confirmGamePreset(){
-  if(!selectedGamePreset) return;
+  if(!selectedGamePreset || gamePresetOperationKind()) return;
   if(!gamePresetReady(selectedGamePreset)){ selectGameFolder(selectedGamePreset.Id||""); return; }
   if(gamePresetApplied(selectedGamePreset) && !gamePresetSelectionChanged()) return;
   openGameModePrompt();
 }
 function applyGamePresetModeChoice(choice,reviewEnergy){
-  if(!selectedGamePreset) return;
+  if(!selectedGamePreset || gamePresetOperationKind()) return;
   const payload=selectedGamePresetPayload();
   const current=normalizedModeName(statePick(lastState,"SessionMode","sessionMode")||"Auto");
   const target=choice && choice!=="keep" ? normalizedModeName(choice) : "";
+  closeGameModePrompt();
   if(payload){ setGamePending("apply",selectedGamePreset.Id||""); send("applyGamePreset",payload); }
-  closeGamePreset();
   if(target){ setSessionMode(target); return; }
   if(reviewEnergy && isPowerSessionMode(current)) openEnergyPrompt(current);
 }
@@ -7692,8 +7754,10 @@ function currentGamesRenderSignature(items,visible){
 function renderGamePresets(s){
   const grid=$("gamesGrid"); if(!grid) return;
   ensureGameLibraryPrefs();
-  if(gameActionPending && gameActionStartedAt && Date.now()-gameActionStartedAt>9000) clearGamePending();
+  expireGamePendingIfNeeded();
   const items=Array.isArray(s.GamePresets)?s.GamePresets:[];
+  const pendingResolved=reconcileGamePresetPending(items);
+  if(pendingResolved && selectedGamePreset){ renderGamePresetTabs(); updateGamePresetActionState(); }
   const visible=filteredGamePresets(items);
   syncGameLibraryChrome(items,visible);
   grid.dataset.view=gameLibraryView;
@@ -7782,19 +7846,26 @@ function gamePresetApplyLabel(){
 function updateGamePresetActionState(){
   const btn=$("gamePresetApplyButton");
   if(!btn||!selectedGamePreset) return;
-  const label=gamePresetApplyLabel();
-  const pending=gameActionPending==="apply" && (!gameActionGameId || gameActionGameId===selectedGamePreset.Id);
+  const operation=gamePresetOperationKind();
+  const label=operation==="apply"?"Aplicando otimizações":(operation==="restore"?"Restaurando padrão":gamePresetApplyLabel());
   const alreadyApplied=label==="Preset aplicado";
   const panel=document.querySelector("#gamePresetOverlay .gamePresetPanel");
-  const cleanApplied=alreadyApplied&&!pending;
-  if(panel) panel.dataset.appliedClean=cleanApplied?"true":"false";
+  const cleanApplied=alreadyApplied&&!operation;
+  if(panel){ panel.dataset.appliedClean=cleanApplied?"true":"false"; panel.dataset.operation=operation||"idle"; }
   const note=$("gamePresetAppliedNote");
-  if(note) note.hidden=!cleanApplied;
+  if(note) note.hidden=!!operation||!cleanApplied;
   const cancel=$("gamePresetCancelButton");
-  if(cancel) cancel.textContent=cleanApplied?"Fechar":"Cancelar";
+  if(cancel){ cancel.textContent=operation?"Aguarde":(cleanApplied?"Fechar":"Cancelar"); cancel.disabled=!!operation; }
+  const restore=document.querySelector("#gamePresetOverlay .gameRestoreBtnNeutral");
+  if(restore) restore.disabled=!!operation;
+  const close=document.querySelector("#gamePresetOverlay .gamePresetClose");
+  if(close){ close.disabled=!!operation; close.setAttribute("aria-disabled",operation?"true":"false"); }
+  const tech=$("gamePresetTechnicalToggle");
+  if(tech) tech.disabled=!!operation;
   btn.textContent=label;
-  btn.disabled=!!(pending||alreadyApplied);
+  btn.disabled=!!(operation||alreadyApplied);
   btn.classList.toggle("is-applied",alreadyApplied);
+  btn.classList.toggle("motion-pending",operation==="apply");
 }
 function updateGamePresetVersionState(g){
   const info=gamePresetVersionInfo(g);
@@ -7859,7 +7930,7 @@ function openGamePreset(id){
   updateGamePresetActionState();
   openOverlay("gamePresetOverlay");
 }
-function setGamePresetTab(tab){ gamePresetActiveTab=tab||"recommended"; renderGamePresetTabs(); }
+function setGamePresetTab(tab){ if(gamePresetOperationKind()) return; gamePresetActiveTab=tab||"recommended"; renderGamePresetTabs(); }
 function setGamePresetTechnical(enabled){
   const before=$("gamePresetTabBody");
   const previousScroll=before?before.scrollTop:0;
@@ -7910,13 +7981,26 @@ function renderOptionGroup(title,items,kind){
   const list=Array.isArray(items)?items:[];
   return '<div class="gamePresetGroup"><h4>'+esc(title)+'</h4>'+(list.length?list.map((item,index)=>renderGameOptionCard(item,index,kind)).join(""):'<div class="gamePresetEmpty">Nenhuma opção real disponível neste grupo.</div>')+'</div>';
 }
+function renderGamePresetOperation(kind){
+  const applying=kind==="apply";
+  const title=applying?"Aplicando otimizações":"Restaurando padrão";
+  const gameName=selectedGamePreset&&selectedGamePreset.Name?selectedGamePreset.Name:"este jogo";
+  const selected=selectedGameOptions.safe.size+selectedGameOptions.experimental.size;
+  const files=Number(selectedGamePreset&&selectedGamePreset.BackupFiles||0);
+  const detail=applying?"Criando ou validando backup, aplicando os ajustes selecionados e aguardando a confirmação do backend.":"Restaurando os arquivos registrados no backup e aguardando a confirmação do backend.";
+  const backup=files>0?files+" arquivo(s) com backup":"Backup será validado antes de alterar arquivos";
+  const steps=applying?["Plano preparado",selected+" ajuste(s) selecionados",backup,"Atualizando biblioteca"]:["Backup localizado",backup,"Restaurando arquivos","Atualizando biblioteca"];
+  return '<div class="gamePresetOperation" role="status" aria-live="polite"><span class="gamePresetOperationSpinner" aria-hidden="true"></span><div class="gamePresetOperationText"><b>'+esc(title)+'</b><p>'+esc(gameName)+' • '+esc(detail)+'</p></div><div class="gamePresetOperationSteps">'+steps.map(step=>'<span>'+esc(step)+'</span>').join("")+'</div></div>';
+}
 function renderGamePresetTabs(){
   if(!selectedGamePreset) return;
   ensureGamePresetModernShell();
-  document.querySelectorAll("#gamePresetTabs button").forEach(btn=>btn.classList.toggle("active",btn.dataset.tab===gamePresetActiveTab));
+  const operation=gamePresetOperationKind();
+  document.querySelectorAll("#gamePresetTabs button").forEach(btn=>{ btn.classList.toggle("active",btn.dataset.tab===gamePresetActiveTab); btn.disabled=!!operation; });
   const body=$("gamePresetTabBody"); if(!body) return;
   const safe=Array.isArray(selectedGamePreset.SafeOptimizations)?selectedGamePreset.SafeOptimizations:(selectedGamePreset.SafeOptions||[]);
   const exp=Array.isArray(selectedGamePreset.ExperimentalOptimizations)?selectedGamePreset.ExperimentalOptimizations:(selectedGamePreset.ExperimentalOptions||[]);
+  if(operation){ body.innerHTML=renderGamePresetOperation(operation); renderGamePresetFooter(); return; }
   if(gamePresetActiveTab==="advanced"){
     body.innerHTML=renderOptionGroup("Opcionais e experimentais",exp,"experimental");
   }else if(gamePresetActiveTab==="backups"){
@@ -7932,6 +8016,12 @@ function renderGamePresetTabs(){
 }
 function renderGamePresetFooter(){
   const target=$("gamePresetFootSummary"); if(!target||!selectedGamePreset) return;
+  const operation=gamePresetOperationKind();
+  if(operation){
+    target.textContent=(operation==="restore"?"Restaurando padrão":"Aplicando otimizações")+" • aguardando confirmação do backend";
+    updateGamePresetActionState();
+    return;
+  }
   const selected=selectedGameOptions.safe.size+selectedGameOptions.experimental.size;
   const experimental=selectedGameOptions.experimental.size;
   const files=Number(selectedGamePreset.BackupFiles||0);

@@ -52,7 +52,7 @@ function Assert-DashboardContains {
     }
 }
 
-Assert-Contains 'private const string AppVersion = "0.8.1"' "Launcher version was not bumped to 0.8.1."
+Assert-Contains 'private const string AppVersion = "0.8.2"' "Launcher version was not bumped to 0.8.2."
 Assert-Contains 'private const string MemoryStabilityGuardMode = "Shadow"' "Memory Stability Guard must start in shadow mode."
 Assert-Contains "CreateMemoryResourceNotification" "Memory Stability Guard must include Windows low-memory notification support."
 Assert-Contains "QueryMemoryResourceNotification" "Memory Stability Guard must query Windows low-memory notifications."
@@ -204,11 +204,26 @@ Assert-DashboardContains "gamePresetAppliedNote" "Game preset compact layout mus
 Assert-DashboardContains "appliedClean" "Game preset panel must expose applied-without-pending-changes state to layout rules."
 Assert-DashboardContains "gamePresetSelectionChanged" "Game preset CTA must compare current selection against the applied state."
 Assert-DashboardContains "updateGamePresetActionState" "Game preset primary CTA must be driven by real operation state."
+Assert-DashboardContains "renderGamePresetOperation" "Game preset apply/restore must show an in-modal operation state instead of closing silently."
+Assert-DashboardContains "gamePresetOperationKind" "Game preset apply/restore must lock modal controls while the backend operation is pending."
+Assert-DashboardContains "reconcileGamePresetPending" "Game preset pending state must resolve from the refreshed backend preset state."
+Assert-DashboardContains "Aplicando otimizações" "Game preset apply must expose clear loading copy in the current app design."
+Assert-DashboardContains "aguardando confirmação do backend" "Game preset loading must not pretend success before backend confirmation."
 Assert-DashboardContains "formatGamePresetHardwareSummary" "Game preset hardware summary must be structured from real PC state."
 Assert-DashboardContains "gameRestoreBtnNeutral" "Game preset restore action must use neutral tertiary styling."
 Assert-DashboardContains "Nenhum backup válido foi encontrado" "Game preset restore must handle missing backups without pretending restore is available."
 Assert-DashboardContains "Informação indisponível" "Game preset technical details must use honest unavailable-state copy instead of fake values."
 Assert-Contains "PresetApplied" "Game preset applied state is missing from the WebView model."
+Assert-Contains "ApplyEaFcPreset" "EAFC preset must apply a real guarded fcsetup.ini recipe instead of only saving state."
+Assert-Contains "FindEaFcSetupIniCandidates" "EAFC preset must look for the current LocalAppData fcsetup.ini path."
+Assert-Contains 'Path.Combine(local, folder, "fcsetup.ini")' "EAFC preset backups must include the LocalAppData settings file."
+Assert-Contains "MAX_FRAME_RATE" "EAFC stutter guard must control the existing frame cap keys when present."
+Assert-Contains "TARGET_FRAME_RATE" "EAFC stutter guard must control the existing target frame cap key when present."
+Assert-DashboardContains "#gameModeOverlay.open{z-index:var(--modal-layer,122)!important}" "Game mode prompt must use the shared modal layer variable instead of a fixed layer."
+Assert-DashboardContains "#energyOverlay.open{z-index:var(--modal-layer,123)!important}" "Energy review prompt must use the shared modal layer variable instead of a fixed layer."
+Assert-DashboardContains "z-index:var(--modal-layer,140)!important" "Game preset modal must not hardcode a layer above child prompts."
+Assert-DashboardContains 'el.style.setProperty("--modal-layer",String(140+index))' "Modal stack must apply real CSS layers, not only logical focus order."
+Assert-DashboardContains "refreshModalStackLayers();" "Opening and closing overlays must refresh visible modal layers."
 Assert-RuntimeContains "PathPending" "Zero Ping QoS must expose pending game path resolution without treating local protection as failed."
 Assert-RuntimeContains 'if ($null -eq $Hints -or' "Game path hint collection must accept the first root instead of treating an empty ArrayList as missing."
 
@@ -237,7 +252,7 @@ if ($memoryGuardEndIndex -lt 0) {
 $memoryGuardBlock = $source.Substring($memoryGuardIndex, $memoryGuardEndIndex - $memoryGuardIndex)
 foreach ($forbidden in @("RunApplyNow", "RunRestore", "SetProcessWorkingSetSize", "EmptyWorkingSet", "PagingFiles", "powercfg", "TrySetMemoryPriority", "TrySetIoPriority", "NtSetInformationProcess", "SetProcessInformation")) {
     if ($memoryGuardBlock -like "*$forbidden*") {
-        throw "Memory Stability Guard must stay diagnostic/shadow in 0.8.1: $forbidden"
+        throw "Memory Stability Guard must stay diagnostic/shadow in 0.8.2: $forbidden"
     }
 }
 

@@ -186,11 +186,11 @@ $vramActionCpuAffinityPercent = 28
 $vramActionMaxCpuPercent = 8.0
 $vramActionMaxAffinityTargets = 4
 $gameVramPriorityMode = $true
-$gameVramPriorityDedicatedMemoryMB = 96.0
-$gameVramPriorityGpuPercent = 0.2
-$gameVramPriorityCpuAffinityPercent = 36
+$gameVramPriorityDedicatedMemoryMB = 128.0
+$gameVramPriorityGpuPercent = 0.5
+$gameVramPriorityCpuAffinityPercent = 0
 $gameVramPriorityMaxCpuPercent = 10.0
-$gameVramPriorityMaxAffinityTargets = 6
+$gameVramPriorityMaxAffinityTargets = 0
 $cpuBoundAssist = $true
 $cpuBoundGameCpuPercent = 6.0
 $cpuBoundBackgroundBoost = 1.35
@@ -3232,7 +3232,7 @@ function Test-GameVramPriorityActive {
     if (-not $gameVramPriorityMode) { return $false }
     if (-not $script:currentGpuOptimization -or -not [bool]$script:currentGpuOptimization.Active) { return $false }
     if ([int]$script:currentGpuOptimization.GamePid -le 0) { return $false }
-    return ([string]$script:currentGpuOptimization.Status -in @("GameVramPriority", "VRAMPressureGuard", "CpuBoundAssist", "GameWorkloadProtected"))
+    return ([string]$script:currentGpuOptimization.Status -eq "GameVramPriority")
 }
 
 function Get-StreamingContext {
@@ -3326,6 +3326,7 @@ function Get-GpuOptimizationContext {
         Status = if ($gpuPressureMonitor) { "Ready" } else { "Off" }
         Game = ""
         GamePid = 0
+        GameRoot = ""
         CpuPercent = 0.0
         GpuPercent = 0.0
         DedicatedMB = 0.0
@@ -3367,6 +3368,8 @@ function Get-GpuOptimizationContext {
 
     $gameProcessId = [int]$anchor.Id
     if ([string]::IsNullOrWhiteSpace($anchorPath)) { $anchorPath = Get-ProcessPathTextFromObject -ProcessLike $anchor }
+    $gameRoot = Get-GameSessionRootFromPath -Path $anchorPath
+    if ([string]::IsNullOrWhiteSpace($gameRoot) -and $UdpGuard -and [bool]$UdpGuard.Active) { $gameRoot = [string]$UdpGuard.GameRoot }
     $cpu = if ($CpuMap -and $CpuMap.ContainsKey($gameProcessId)) { [double]$CpuMap[$gameProcessId] } else { 0.0 }
     $gpu = 0.0
     $dedicated = 0.0
@@ -3397,6 +3400,7 @@ function Get-GpuOptimizationContext {
         Status = $status
         Game = [string]$anchor.ProcessName
         GamePid = $gameProcessId
+        GameRoot = $gameRoot
         CpuPercent = [math]::Round($cpu, 1)
         GpuPercent = [math]::Round($gpu, 1)
         DedicatedMB = [math]::Round($dedicated, 1)
@@ -5641,9 +5645,9 @@ function Get-CandidateWeight {
     if ([bool]$Row.VramPressureActive -and -not [bool]$Row.UdpGameProtected -and -not $Row.GuardReason -and -not [bool]$Row.SwitchFastWake) { $weight *= 1.12 }
     if ([bool]$Row.GameVramPriorityActive -and -not [bool]$Row.UdpGameProtected -and -not $Row.GuardReason -and -not [bool]$Row.SwitchFastWake) {
         if (Test-GameVramPriorityCandidate -Row $Row) {
-            $weight *= 1.22
+            $weight *= 1.10
         } elseif ([double]$Row.GpuDedicatedMB -gt 0.0 -or [double]$Row.GpuPercent -gt 0.0) {
-            $weight *= 1.08
+            $weight *= 1.03
         }
     }
     if (Test-StreamingSafeLaneActive) {
@@ -5663,7 +5667,7 @@ function Get-CandidateWeight {
         if ([string]$Row.Role -in @("Browser", "LauncherHelper", "StreamHelper")) {
             $weight *= 1.16
         } elseif ([string]$Row.Role -notin @("Streaming", "Communication", "Media", "GameCandidate", "Professional", "Development")) {
-            $weight *= 1.08
+            $weight *= 1.03
         }
     }
     return [math]::Round($weight, 3)
@@ -5857,7 +5861,7 @@ function Get-NapPolicy {
     $priorityClassValue = $napTierPriority[$tier]
     $memoryPriorityValue = [int]$napTierMemory[$tier]
     $ioPriorityValue = [int]$napTierIo[$tier]
-    if ($reason -in @("vram-action-helper-containment", "game-vram-priority-helper")) {
+    if ($reason -eq "vram-action-helper-containment") {
         $priorityClassValue = $napTierPriority["Deep"]
         $memoryPriorityValue = [int]$napTierMemory["Deep"]
         $ioPriorityValue = [int]$napTierIo["Deep"]
@@ -5993,11 +5997,12 @@ function Test-GameVramPriorityCandidate {
     if ([bool]$Row.UdpGameProtected -or $Row.GuardReason -or [bool]$Row.SwitchFastWake) { return $false }
     if ([string]$Row.AppPolicy -eq "Protect") { return $false }
     if ($realtimeFriendlyNames.Contains([string]$Row.ProcessName)) { return $false }
-    if ([string]$Row.Role -in @("Streaming", "Communication", "Media", "GameCandidate", "ShaderCompiler")) { return $false }
+    if ([string]$Row.Role -notin @("Browser", "Launcher", "LauncherHelper")) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Row.GameSessionRoot) -and -not [string]::IsNullOrWhiteSpace([string]$script:currentGpuOptimization.GameRoot) -and (Test-SameGameSessionRoot -Left ([string]$Row.GameSessionRoot) -Right ([string]$script:currentGpuOptimization.GameRoot))) { return $false }
+    if ([double]$Row.GpuDedicatedMB -le 0.0 -and [double]$Row.GpuPercent -le 0.0) { return $false }
     if ([double]$Row.CpuPercent -gt $gameVramPriorityMaxCpuPercent) { return $false }
     if ([double]$Row.GpuDedicatedMB -ge $gameVramPriorityDedicatedMemoryMB) { return $true }
-    if ([double]$Row.GpuPercent -ge $gameVramPriorityGpuPercent -and [double]$Row.WorkingSetMB -ge 64.0) { return $true }
-    if ([string]$Row.Role -in @("Browser", "Launcher", "LauncherHelper", "StreamHelper") -and [double]$Row.WorkingSetMB -ge 96.0) { return $true }
+    if ([double]$Row.GpuPercent -ge $gameVramPriorityGpuPercent -and [double]$Row.WorkingSetMB -ge 128.0) { return $true }
     return $false
 }
 
@@ -6018,9 +6023,8 @@ function Test-GameVramPriorityAffinityCandidate {
         [object]$Policy
     )
 
-    if (-not (Test-GameVramPriorityCandidate -Row $Row)) { return $false }
-    if (-not $Policy -or [string]$Policy.Tier -eq "Light") { return $false }
-    return ([string]$Row.Role -in @("Browser", "Launcher", "LauncherHelper", "StreamHelper"))
+    return $false
+
 }
 
 function Set-ProcessAffinityMask {

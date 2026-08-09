@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 - 2026-08-08
+
+- Softened the preventive Game VRAM Priority path so it only targets unrelated browser/launcher helpers with real GPU or VRAM activity instead of memory-only background apps.
+- Kept the game session root protected so helpers belonging to the active game are not treated as surrounding contention.
+- Prevented the Game VRAM Priority preventive path from escalating to Deep priority/memory/I/O or applying CPU affinity; stronger containment stays reserved for real VRAM pressure.
+- Raised preventive GPU/VRAM thresholds and reduced candidate weighting to avoid inconsistent stutter with very heavy foreground games while preserving the 0.8.x visual update.
+- Kept the preset application flow inside the guided Games library modal, with a visible "Aplicando otimizações" / restore state that waits for backend confirmation instead of closing silently.
+- Fixed the Games library modal stack so the "Modo já preparado" and energy review prompts always render above the guided preset modal instead of being hidden behind it.
+- Added a guarded EA SPORTS FC 26 preset application path that finds the real LocalAppData `fcsetup.ini`, creates/validates backups, and updates only existing supported keys selected by the user.
+- Expanded EAFC preset backups to cover the current LocalAppData settings file and legacy Documents settings without inventing files or forcing unsupported keys.
+- Added regression coverage to lock the conservative VRAM behavior, EAFC recipe path, preset loading state, and modal stacking so future releases do not reintroduce early affinity, Deep containment, silent apply, or hidden prompts.
 ## 0.8.1 - 2026-08-02
 
 - Added Game VRAM Priority as a preventive gaming-session guard: when a real game is detected, surrounding GPU/VRAM consumers can be softened before VRAM pressure becomes elevated or critical.

@@ -179,11 +179,24 @@ foreach ($needle in @("Test-StreamingSafeLaneActive", "GpuOptimizationActive", "
     }
 }
 
+$gameVramActiveBlock = Get-FunctionBlock "Test-GameVramPriorityActive"
+if ($gameVramActiveBlock -notlike '*Status -eq "GameVramPriority"*') {
+    throw "Game VRAM priority must only arm on its own preventive status."
+}
+foreach ($unsafeStatus in @("VRAMPressureGuard", "CpuBoundAssist", "GameWorkloadProtected")) {
+    if ($gameVramActiveBlock -like "*$unsafeStatus*") {
+        throw "Game VRAM priority active guard must not inherit $unsafeStatus."
+    }
+}
+
 $policyBlock = Get-FunctionBlock "Get-NapPolicy"
 foreach ($needle in @("Test-StreamingSafeLaneActive", "gpu-workload-helper-containment", "vram-action-helper-containment", "game-vram-priority-helper", "gpu-vram", "gpu-action", "Test-MultiplayerGameSessionActive")) {
     if ($policyBlock -notlike "*$needle*") {
         throw "Nap policy is missing $needle."
     }
+}
+if ($policyBlock -like '*"vram-action-helper-containment", "game-vram-priority-helper"*') {
+    throw "Preventive Game VRAM priority must not be promoted to Deep nap policy."
 }
 $gameVramPolicyIndex = $policyBlock.IndexOf("game-vram-priority-helper", [StringComparison]::Ordinal)
 $launcherHelperPolicyIndex = $policyBlock.IndexOf('$Row.Role -eq "LauncherHelper"', [StringComparison]::Ordinal)
@@ -192,10 +205,14 @@ if ($gameVramPolicyIndex -lt 0 -or $launcherHelperPolicyIndex -lt 0 -or $gameVra
 }
 
 $gameVramCandidateBlock = Get-FunctionBlock "Test-GameVramPriorityCandidate"
-foreach ($needle in @("UdpGameProtected", "GuardReason", "SwitchFastWake", "AppPolicy -eq `"Protect`"", "GameCandidate", "GpuDedicatedMB", "GpuPercent")) {
+foreach ($needle in @("UdpGameProtected", "GuardReason", "SwitchFastWake", "AppPolicy -eq `"Protect`"", "Role -notin", "GameSessionRoot", "GameRoot", "GpuDedicatedMB -le 0.0", "GpuDedicatedMB", "GpuPercent", "WorkingSetMB -ge 128.0")) {
     if ($gameVramCandidateBlock -notlike "*$needle*") {
         throw "Game VRAM priority candidate guard is missing $needle."
     }
+}
+$gameVramAffinityBlock = Get-FunctionBlock "Test-GameVramPriorityAffinityCandidate"
+if ($gameVramAffinityBlock -notlike '*return $false*' -or $gameVramAffinityBlock -like '*Test-GameVramPriorityCandidate*') {
+    throw "Preventive Game VRAM priority must not apply CPU affinity."
 }
 
 $healthBlock = Get-FunctionBlock "Write-EngineHealthState"

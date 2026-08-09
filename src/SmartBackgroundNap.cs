@@ -33,7 +33,7 @@ using Microsoft.Web.WebView2.Wpf;
 internal static class SmartBackgroundNap
 {
     private const string AppName = "Smart Background Nap";
-    private const string AppVersion = "0.8.1";
+    private const string AppVersion = "0.8.2";
     private const string CreatorLine = "Criado por KaozyKing | GitHub: kingkaozydev";
     private const string AutoTaskName = "SmartBackgroundNap";
     private const string TrayTaskName = "SmartBackgroundNapTray";
@@ -12234,10 +12234,12 @@ internal static class SmartBackgroundNap
             if (selectedSafeOptions.Count == 0) { selectedSafeOptions = new List<string>(definition.SafeOptions ?? new string[0]); }
             bool experimental = selectedExperimentalOptions.Count > 0 || GetBool(message, "experimental");
             int backupFiles = EnsureGamePresetFileBackups(definition);
+            GamePresetApplyResult recipeResult = ApplyGamePresetRecipe(definition, selectedSafeOptions, selectedExperimentalOptions);
 
             SaveGamePresetState(definition, experimental, selectedSafeOptions, selectedExperimentalOptions, backupFiles);
-            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
-            return new RunResult(0, "Preset de jogo salvo: " + definition.Name + ". O modo atual do motor foi mantido.");
+            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " changes=" + recipeResult.ChangedValues.ToString(CultureInfo.InvariantCulture) + " skipped=" + recipeResult.SkippedValues.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
+            if (!recipeResult.Success) { return new RunResult(3, recipeResult.Summary); }
+            return new RunResult(0, recipeResult.Summary);
         }
 
         private void SaveGamePolicy(string processName, string policy)
@@ -12250,6 +12252,134 @@ internal static class SmartBackgroundNap
             SetAppPolicyFromMessage(message);
         }
 
+        private sealed class GamePresetApplyResult
+        {
+            public bool Success;
+            public int ChangedValues;
+            public int SkippedValues;
+            public string Summary;
+        }
+
+        private static GamePresetApplyResult ApplyGamePresetRecipe(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            string id = (definition == null ? "" : definition.Id ?? "").Trim().ToLowerInvariant();
+            if (id == "eafc26") { return ApplyEaFcPreset(definition, safeOptions, experimentalOptions); }
+            return new GamePresetApplyResult { Success = true, ChangedValues = 0, SkippedValues = 0, Summary = "Preset de jogo salvo: " + (definition == null ? "jogo" : definition.Name) + ". O modo atual do motor foi mantido." };
+        }
+
+        private static GamePresetApplyResult ApplyEaFcPreset(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            List<string> files = FindEaFcSetupIniCandidates();
+            string setupPath = files.Count > 0 ? files[0] : "";
+            if (String.IsNullOrWhiteSpace(setupPath))
+            {
+                return new GamePresetApplyResult { Success = false, ChangedValues = 0, SkippedValues = 0, Summary = "Não encontrei o fcsetup.ini do EA SPORTS FC. Abra o jogo uma vez, confirme que as configurações foram criadas e tente aplicar novamente." };
+            }
+
+            List<string> selected = new List<string>();
+            if (safeOptions != null) { selected.AddRange(safeOptions); }
+            if (experimentalOptions != null) { selected.AddRange(experimentalOptions); }
+            string text = File.ReadAllText(setupPath, Encoding.UTF8);
+            string newline = text.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            List<string> lines = new List<string>(Regex.Split(text, "\r?\n"));
+            while (lines.Count > 0 && lines[lines.Count - 1].Length == 0) { lines.RemoveAt(lines.Count - 1); }
+            Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Match match = Regex.Match(lines[i] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                if (match.Success && !index.ContainsKey(match.Groups[1].Value)) { index[match.Groups[1].Value] = i; }
+            }
+
+            int changed = 0;
+            int skipped = 0;
+            Func<string, bool> selectedHas = delegate(string fragment)
+            {
+                if (selected.Count == 0) { return true; }
+                foreach (string item in selected)
+                {
+                    if ((item ?? "").IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+                }
+                return false;
+            };
+
+            Action<string, string> setValue = delegate(string key, string value)
+            {
+                if (String.IsNullOrWhiteSpace(key)) { return; }
+                int lineIndex;
+                if (!index.TryGetValue(key, out lineIndex)) { skipped++; return; }
+                Match current = Regex.Match(lines[lineIndex] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                string oldValue = current.Success ? current.Groups[2].Value.Trim() : "";
+                if (String.Equals(oldValue, value, StringComparison.OrdinalIgnoreCase)) { return; }
+                lines[lineIndex] = key + " = " + value;
+                changed++;
+            };
+
+            int refresh = 0;
+            int refreshLine;
+            if (index.TryGetValue("REFRESH_RATE", out refreshLine))
+            {
+                Match currentRefresh = Regex.Match(lines[refreshLine] ?? "", @"=\s*(-?\d+)");
+                if (currentRefresh.Success) { Int32.TryParse(currentRefresh.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out refresh); }
+            }
+            string refreshCap = refresh >= 60 && refresh <= 360 ? refresh.ToString(CultureInfo.InvariantCulture) : "";
+
+            if (selectedHas("Stutter guard"))
+            {
+                if (!String.IsNullOrWhiteSpace(refreshCap))
+                {
+                    setValue("MAX_FRAME_RATE", refreshCap);
+                    setValue("TARGET_FRAME_RATE", refreshCap);
+                }
+                else
+                {
+                    skipped += 2;
+                }
+                setValue("DYNAMIC_RESOLUTION", "0");
+                setValue("NIS_AT_FULL_FPS", "1");
+            }
+
+            if (selectedHas("CPU/GPU balance"))
+            {
+                setValue("STRAND_BASED_HAIR", "0");
+                setValue("CROWD_QUALITY", "0");
+                setValue("CLOTH_QUALITY", "0");
+                setValue("MOTION_BLUR", "0");
+                setValue("DYNAMIC_AO_QUALITY", "0");
+                setValue("GRASS_QUALITY", "0");
+            }
+
+            if (selectedHas("Fullscreen") || selectedHas("Hz corretos"))
+            {
+                setValue("FULLSCREEN", "1");
+                setValue("WINDOWED_BORDERLESS", "0");
+                if (!String.IsNullOrWhiteSpace(refreshCap)) { setValue("REFRESH_RATE", refreshCap); }
+            }
+
+            if (changed > 0)
+            {
+                AtomicWriteAllText(setupPath, String.Join(newline, lines.ToArray()) + newline, Encoding.UTF8);
+            }
+
+            string status = changed > 0
+                ? "Preset do EA SPORTS FC aplicado: " + changed.ToString(CultureInfo.InvariantCulture) + " valor(es) atualizados no fcsetup.ini. Reinicie o jogo para garantir que o FC carregue as novas configurações."
+                : "Preset do EA SPORTS FC validado: o fcsetup.ini já estava alinhado com os ajustes selecionados. Reinicie o jogo se ele estava aberto durante a aplicação.";
+            if (skipped > 0) { status += " " + skipped.ToString(CultureInfo.InvariantCulture) + " item(ns) foram ignorados porque a chave não existe neste arquivo."; }
+            return new GamePresetApplyResult { Success = true, ChangedValues = changed, SkippedValues = skipped, Summary = status };
+        }
+
+        private static List<string> FindEaFcSetupIniCandidates()
+        {
+            List<string> files = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
+            {
+                AddExistingFile(files, Path.Combine(local, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fifasetup.ini"));
+            }
+            return files;
+        }
         private static void SaveGamePresetState(GamePresetDefinition definition, bool experimental, List<string> safeOptions, List<string> experimentalOptions, int backupFiles)
         {
             Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -12310,13 +12440,19 @@ internal static class SmartBackgroundNap
             }
             else if (id == "eafc26")
             {
-                foreach (string folder in new[] { "FC 26", "EA SPORTS FC 26", "FC 25", "EA SPORTS FC 25", "FC 24", "EA SPORTS FC 24" })
+                foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
                 {
-                    string root = Path.Combine(docs, folder);
-                    AddExistingFile(files, Path.Combine(root, "fcsetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "fifasetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "settings.ini"));
-                    AddExistingFile(files, Path.Combine(root, "buttonDataSetup.ini"));
+                    string localRoot = Path.Combine(local, folder);
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup", "fcsetup_default.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "buttonDataSetupV1.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "settings", "overrideAutodetect.lua"));
+
+                    string docsRoot = Path.Combine(docs, folder);
+                    AddExistingFile(files, Path.Combine(docsRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "fifasetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "settings.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "buttonDataSetup.ini"));
                 }
             }
             else if (id == "cs2")
@@ -15889,16 +16025,23 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             string gameId = GetMapString(message, "gameId");
             GamePresetDefinition definition = GetGamePresetDefinitions().Find(delegate(GamePresetDefinition item) { return String.Equals(item.Id, gameId, StringComparison.OrdinalIgnoreCase); });
             if (definition == null) { return new RunResult(1, "Preset de jogo desconhecido."); }
+            string installPath = FindGameInstallPath(definition);
+            if (String.IsNullOrWhiteSpace(installPath))
+            {
+                return new RunResult(2, "Localize a pasta de " + definition.Name + " antes de aplicar o preset. Assim o Smart Nap só altera arquivos do jogo correto.");
+            }
 
             List<string> selectedSafeOptions = GetMapStringList(message, "safeOptions");
             List<string> selectedExperimentalOptions = GetMapStringList(message, "experimentalOptions");
             if (selectedSafeOptions.Count == 0) { selectedSafeOptions = new List<string>(definition.SafeOptions ?? new string[0]); }
             bool experimental = selectedExperimentalOptions.Count > 0 || GetBool(message, "experimental");
             int backupFiles = EnsureGamePresetFileBackups(definition);
+            GamePresetApplyResult recipeResult = ApplyGamePresetRecipe(definition, selectedSafeOptions, selectedExperimentalOptions);
 
             SaveGamePresetState(definition, experimental, selectedSafeOptions, selectedExperimentalOptions, backupFiles);
-            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
-            return new RunResult(0, "Preset de jogo salvo: " + definition.Name + ". O modo atual do motor foi mantido.");
+            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " changes=" + recipeResult.ChangedValues.ToString(CultureInfo.InvariantCulture) + " skipped=" + recipeResult.SkippedValues.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
+            if (!recipeResult.Success) { return new RunResult(3, recipeResult.Summary); }
+            return new RunResult(0, recipeResult.Summary);
         }
 
         private void SaveGamePolicy(string processName, string policy)
@@ -15911,6 +16054,134 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             SetAppPolicyFromMessage(message);
         }
 
+        private sealed class GamePresetApplyResult
+        {
+            public bool Success;
+            public int ChangedValues;
+            public int SkippedValues;
+            public string Summary;
+        }
+
+        private static GamePresetApplyResult ApplyGamePresetRecipe(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            string id = (definition == null ? "" : definition.Id ?? "").Trim().ToLowerInvariant();
+            if (id == "eafc26") { return ApplyEaFcPreset(definition, safeOptions, experimentalOptions); }
+            return new GamePresetApplyResult { Success = true, ChangedValues = 0, SkippedValues = 0, Summary = "Preset de jogo salvo: " + (definition == null ? "jogo" : definition.Name) + ". O modo atual do motor foi mantido." };
+        }
+
+        private static GamePresetApplyResult ApplyEaFcPreset(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            List<string> files = FindEaFcSetupIniCandidates();
+            string setupPath = files.Count > 0 ? files[0] : "";
+            if (String.IsNullOrWhiteSpace(setupPath))
+            {
+                return new GamePresetApplyResult { Success = false, ChangedValues = 0, SkippedValues = 0, Summary = "Não encontrei o fcsetup.ini do EA SPORTS FC. Abra o jogo uma vez, confirme que as configurações foram criadas e tente aplicar novamente." };
+            }
+
+            List<string> selected = new List<string>();
+            if (safeOptions != null) { selected.AddRange(safeOptions); }
+            if (experimentalOptions != null) { selected.AddRange(experimentalOptions); }
+            string text = File.ReadAllText(setupPath, Encoding.UTF8);
+            string newline = text.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            List<string> lines = new List<string>(Regex.Split(text, "\r?\n"));
+            while (lines.Count > 0 && lines[lines.Count - 1].Length == 0) { lines.RemoveAt(lines.Count - 1); }
+            Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Match match = Regex.Match(lines[i] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                if (match.Success && !index.ContainsKey(match.Groups[1].Value)) { index[match.Groups[1].Value] = i; }
+            }
+
+            int changed = 0;
+            int skipped = 0;
+            Func<string, bool> selectedHas = delegate(string fragment)
+            {
+                if (selected.Count == 0) { return true; }
+                foreach (string item in selected)
+                {
+                    if ((item ?? "").IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+                }
+                return false;
+            };
+
+            Action<string, string> setValue = delegate(string key, string value)
+            {
+                if (String.IsNullOrWhiteSpace(key)) { return; }
+                int lineIndex;
+                if (!index.TryGetValue(key, out lineIndex)) { skipped++; return; }
+                Match current = Regex.Match(lines[lineIndex] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                string oldValue = current.Success ? current.Groups[2].Value.Trim() : "";
+                if (String.Equals(oldValue, value, StringComparison.OrdinalIgnoreCase)) { return; }
+                lines[lineIndex] = key + " = " + value;
+                changed++;
+            };
+
+            int refresh = 0;
+            int refreshLine;
+            if (index.TryGetValue("REFRESH_RATE", out refreshLine))
+            {
+                Match currentRefresh = Regex.Match(lines[refreshLine] ?? "", @"=\s*(-?\d+)");
+                if (currentRefresh.Success) { Int32.TryParse(currentRefresh.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out refresh); }
+            }
+            string refreshCap = refresh >= 60 && refresh <= 360 ? refresh.ToString(CultureInfo.InvariantCulture) : "";
+
+            if (selectedHas("Stutter guard"))
+            {
+                if (!String.IsNullOrWhiteSpace(refreshCap))
+                {
+                    setValue("MAX_FRAME_RATE", refreshCap);
+                    setValue("TARGET_FRAME_RATE", refreshCap);
+                }
+                else
+                {
+                    skipped += 2;
+                }
+                setValue("DYNAMIC_RESOLUTION", "0");
+                setValue("NIS_AT_FULL_FPS", "1");
+            }
+
+            if (selectedHas("CPU/GPU balance"))
+            {
+                setValue("STRAND_BASED_HAIR", "0");
+                setValue("CROWD_QUALITY", "0");
+                setValue("CLOTH_QUALITY", "0");
+                setValue("MOTION_BLUR", "0");
+                setValue("DYNAMIC_AO_QUALITY", "0");
+                setValue("GRASS_QUALITY", "0");
+            }
+
+            if (selectedHas("Fullscreen") || selectedHas("Hz corretos"))
+            {
+                setValue("FULLSCREEN", "1");
+                setValue("WINDOWED_BORDERLESS", "0");
+                if (!String.IsNullOrWhiteSpace(refreshCap)) { setValue("REFRESH_RATE", refreshCap); }
+            }
+
+            if (changed > 0)
+            {
+                AtomicWriteAllText(setupPath, String.Join(newline, lines.ToArray()) + newline, Encoding.UTF8);
+            }
+
+            string status = changed > 0
+                ? "Preset do EA SPORTS FC aplicado: " + changed.ToString(CultureInfo.InvariantCulture) + " valor(es) atualizados no fcsetup.ini. Reinicie o jogo para garantir que o FC carregue as novas configurações."
+                : "Preset do EA SPORTS FC validado: o fcsetup.ini já estava alinhado com os ajustes selecionados. Reinicie o jogo se ele estava aberto durante a aplicação.";
+            if (skipped > 0) { status += " " + skipped.ToString(CultureInfo.InvariantCulture) + " item(ns) foram ignorados porque a chave não existe neste arquivo."; }
+            return new GamePresetApplyResult { Success = true, ChangedValues = changed, SkippedValues = skipped, Summary = status };
+        }
+
+        private static List<string> FindEaFcSetupIniCandidates()
+        {
+            List<string> files = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
+            {
+                AddExistingFile(files, Path.Combine(local, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fifasetup.ini"));
+            }
+            return files;
+        }
         private static void SaveGamePresetState(GamePresetDefinition definition, bool experimental, List<string> safeOptions, List<string> experimentalOptions, int backupFiles)
         {
             Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -15971,13 +16242,19 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             }
             else if (id == "eafc26")
             {
-                foreach (string folder in new[] { "FC 26", "EA SPORTS FC 26", "FC 25", "EA SPORTS FC 25", "FC 24", "EA SPORTS FC 24" })
+                foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
                 {
-                    string root = Path.Combine(docs, folder);
-                    AddExistingFile(files, Path.Combine(root, "fcsetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "fifasetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "settings.ini"));
-                    AddExistingFile(files, Path.Combine(root, "buttonDataSetup.ini"));
+                    string localRoot = Path.Combine(local, folder);
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup", "fcsetup_default.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "buttonDataSetupV1.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "settings", "overrideAutodetect.lua"));
+
+                    string docsRoot = Path.Combine(docs, folder);
+                    AddExistingFile(files, Path.Combine(docsRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "fifasetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "settings.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "buttonDataSetup.ini"));
                 }
             }
             else if (id == "cs2")
@@ -18218,16 +18495,23 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             string gameId = GetMapString(message, "gameId");
             GamePresetDefinition definition = GetGamePresetDefinitions().Find(delegate(GamePresetDefinition item) { return String.Equals(item.Id, gameId, StringComparison.OrdinalIgnoreCase); });
             if (definition == null) { return new RunResult(1, "Preset de jogo desconhecido."); }
+            string installPath = FindGameInstallPath(definition);
+            if (String.IsNullOrWhiteSpace(installPath))
+            {
+                return new RunResult(2, "Localize a pasta de " + definition.Name + " antes de aplicar o preset. Assim o Smart Nap só altera arquivos do jogo correto.");
+            }
 
             List<string> selectedSafeOptions = GetMapStringList(message, "safeOptions");
             List<string> selectedExperimentalOptions = GetMapStringList(message, "experimentalOptions");
             if (selectedSafeOptions.Count == 0) { selectedSafeOptions = new List<string>(definition.SafeOptions ?? new string[0]); }
             bool experimental = selectedExperimentalOptions.Count > 0 || GetBool(message, "experimental");
             int backupFiles = EnsureGamePresetFileBackups(definition);
+            GamePresetApplyResult recipeResult = ApplyGamePresetRecipe(definition, selectedSafeOptions, selectedExperimentalOptions);
 
             SaveGamePresetState(definition, experimental, selectedSafeOptions, selectedExperimentalOptions, backupFiles);
-            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
-            return new RunResult(0, "Preset de jogo salvo: " + definition.Name + ". O modo atual do motor foi mantido.");
+            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " changes=" + recipeResult.ChangedValues.ToString(CultureInfo.InvariantCulture) + " skipped=" + recipeResult.SkippedValues.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
+            if (!recipeResult.Success) { return new RunResult(3, recipeResult.Summary); }
+            return new RunResult(0, recipeResult.Summary);
         }
 
         private void SaveGamePolicy(string processName, string policy)
@@ -18240,6 +18524,134 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             SetAppPolicyFromMessage(message);
         }
 
+        private sealed class GamePresetApplyResult
+        {
+            public bool Success;
+            public int ChangedValues;
+            public int SkippedValues;
+            public string Summary;
+        }
+
+        private static GamePresetApplyResult ApplyGamePresetRecipe(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            string id = (definition == null ? "" : definition.Id ?? "").Trim().ToLowerInvariant();
+            if (id == "eafc26") { return ApplyEaFcPreset(definition, safeOptions, experimentalOptions); }
+            return new GamePresetApplyResult { Success = true, ChangedValues = 0, SkippedValues = 0, Summary = "Preset de jogo salvo: " + (definition == null ? "jogo" : definition.Name) + ". O modo atual do motor foi mantido." };
+        }
+
+        private static GamePresetApplyResult ApplyEaFcPreset(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            List<string> files = FindEaFcSetupIniCandidates();
+            string setupPath = files.Count > 0 ? files[0] : "";
+            if (String.IsNullOrWhiteSpace(setupPath))
+            {
+                return new GamePresetApplyResult { Success = false, ChangedValues = 0, SkippedValues = 0, Summary = "Não encontrei o fcsetup.ini do EA SPORTS FC. Abra o jogo uma vez, confirme que as configurações foram criadas e tente aplicar novamente." };
+            }
+
+            List<string> selected = new List<string>();
+            if (safeOptions != null) { selected.AddRange(safeOptions); }
+            if (experimentalOptions != null) { selected.AddRange(experimentalOptions); }
+            string text = File.ReadAllText(setupPath, Encoding.UTF8);
+            string newline = text.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            List<string> lines = new List<string>(Regex.Split(text, "\r?\n"));
+            while (lines.Count > 0 && lines[lines.Count - 1].Length == 0) { lines.RemoveAt(lines.Count - 1); }
+            Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Match match = Regex.Match(lines[i] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                if (match.Success && !index.ContainsKey(match.Groups[1].Value)) { index[match.Groups[1].Value] = i; }
+            }
+
+            int changed = 0;
+            int skipped = 0;
+            Func<string, bool> selectedHas = delegate(string fragment)
+            {
+                if (selected.Count == 0) { return true; }
+                foreach (string item in selected)
+                {
+                    if ((item ?? "").IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+                }
+                return false;
+            };
+
+            Action<string, string> setValue = delegate(string key, string value)
+            {
+                if (String.IsNullOrWhiteSpace(key)) { return; }
+                int lineIndex;
+                if (!index.TryGetValue(key, out lineIndex)) { skipped++; return; }
+                Match current = Regex.Match(lines[lineIndex] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                string oldValue = current.Success ? current.Groups[2].Value.Trim() : "";
+                if (String.Equals(oldValue, value, StringComparison.OrdinalIgnoreCase)) { return; }
+                lines[lineIndex] = key + " = " + value;
+                changed++;
+            };
+
+            int refresh = 0;
+            int refreshLine;
+            if (index.TryGetValue("REFRESH_RATE", out refreshLine))
+            {
+                Match currentRefresh = Regex.Match(lines[refreshLine] ?? "", @"=\s*(-?\d+)");
+                if (currentRefresh.Success) { Int32.TryParse(currentRefresh.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out refresh); }
+            }
+            string refreshCap = refresh >= 60 && refresh <= 360 ? refresh.ToString(CultureInfo.InvariantCulture) : "";
+
+            if (selectedHas("Stutter guard"))
+            {
+                if (!String.IsNullOrWhiteSpace(refreshCap))
+                {
+                    setValue("MAX_FRAME_RATE", refreshCap);
+                    setValue("TARGET_FRAME_RATE", refreshCap);
+                }
+                else
+                {
+                    skipped += 2;
+                }
+                setValue("DYNAMIC_RESOLUTION", "0");
+                setValue("NIS_AT_FULL_FPS", "1");
+            }
+
+            if (selectedHas("CPU/GPU balance"))
+            {
+                setValue("STRAND_BASED_HAIR", "0");
+                setValue("CROWD_QUALITY", "0");
+                setValue("CLOTH_QUALITY", "0");
+                setValue("MOTION_BLUR", "0");
+                setValue("DYNAMIC_AO_QUALITY", "0");
+                setValue("GRASS_QUALITY", "0");
+            }
+
+            if (selectedHas("Fullscreen") || selectedHas("Hz corretos"))
+            {
+                setValue("FULLSCREEN", "1");
+                setValue("WINDOWED_BORDERLESS", "0");
+                if (!String.IsNullOrWhiteSpace(refreshCap)) { setValue("REFRESH_RATE", refreshCap); }
+            }
+
+            if (changed > 0)
+            {
+                AtomicWriteAllText(setupPath, String.Join(newline, lines.ToArray()) + newline, Encoding.UTF8);
+            }
+
+            string status = changed > 0
+                ? "Preset do EA SPORTS FC aplicado: " + changed.ToString(CultureInfo.InvariantCulture) + " valor(es) atualizados no fcsetup.ini. Reinicie o jogo para garantir que o FC carregue as novas configurações."
+                : "Preset do EA SPORTS FC validado: o fcsetup.ini já estava alinhado com os ajustes selecionados. Reinicie o jogo se ele estava aberto durante a aplicação.";
+            if (skipped > 0) { status += " " + skipped.ToString(CultureInfo.InvariantCulture) + " item(ns) foram ignorados porque a chave não existe neste arquivo."; }
+            return new GamePresetApplyResult { Success = true, ChangedValues = changed, SkippedValues = skipped, Summary = status };
+        }
+
+        private static List<string> FindEaFcSetupIniCandidates()
+        {
+            List<string> files = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
+            {
+                AddExistingFile(files, Path.Combine(local, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fifasetup.ini"));
+            }
+            return files;
+        }
         private static void SaveGamePresetState(GamePresetDefinition definition, bool experimental, List<string> safeOptions, List<string> experimentalOptions, int backupFiles)
         {
             Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -18300,13 +18712,19 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             }
             else if (id == "eafc26")
             {
-                foreach (string folder in new[] { "FC 26", "EA SPORTS FC 26", "FC 25", "EA SPORTS FC 25", "FC 24", "EA SPORTS FC 24" })
+                foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
                 {
-                    string root = Path.Combine(docs, folder);
-                    AddExistingFile(files, Path.Combine(root, "fcsetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "fifasetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "settings.ini"));
-                    AddExistingFile(files, Path.Combine(root, "buttonDataSetup.ini"));
+                    string localRoot = Path.Combine(local, folder);
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup", "fcsetup_default.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "buttonDataSetupV1.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "settings", "overrideAutodetect.lua"));
+
+                    string docsRoot = Path.Combine(docs, folder);
+                    AddExistingFile(files, Path.Combine(docsRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "fifasetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "settings.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "buttonDataSetup.ini"));
                 }
             }
             else if (id == "cs2")
