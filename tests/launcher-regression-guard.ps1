@@ -52,7 +52,7 @@ function Assert-DashboardContains {
     }
 }
 
-Assert-Contains 'private const string AppVersion = "0.8.2"' "Launcher version was not bumped to 0.8.2."
+Assert-Contains 'private const string AppVersion = "0.9.0"' "Launcher version was not bumped to 0.9.0."
 Assert-Contains 'private const string MemoryStabilityGuardMode = "Shadow"' "Memory Stability Guard must start in shadow mode."
 Assert-Contains "CreateMemoryResourceNotification" "Memory Stability Guard must include Windows low-memory notification support."
 Assert-Contains "QueryMemoryResourceNotification" "Memory Stability Guard must query Windows low-memory notifications."
@@ -70,6 +70,10 @@ Assert-Contains "windowsTweakSanityScanner.shadow" "Windows Tweak Sanity Scanner
 Assert-Contains "hybridCpuSchedulerGuard.shadow" "Hybrid CPU Scheduler Guard capability is missing."
 Assert-Contains "lowImpactRuntime.v1" "Low Impact Runtime capability is missing."
 Assert-Contains "systemOptimizationRecommendations.v1" "System optimization recommendation capability is missing."
+Assert-Contains "ApplySessionOptimizationSnapshot" "Session Orchestrator derived snapshot is missing."
+Assert-Contains "SessionOptimizationMemoryReserveMB" "Performance Reserve session margin must be exposed to the launcher."
+Assert-Contains "SessionOptimizationLoadShieldActive" "Load Shield session state must be exposed to the launcher."
+Assert-Contains "SessionOptimizationAdaptiveIntensity" "Adaptive Aggression session state must be exposed to the launcher."
 Assert-Contains "SystemOptimizationRecommendation" "System optimization recommendation model is missing."
 Assert-Contains "SystemIntegrityRecommendations" "System optimization recommendations must be exposed to the launcher."
 Assert-Contains "SafetyGate" "System optimization recommendations must expose a safety gate."
@@ -252,7 +256,7 @@ if ($memoryGuardEndIndex -lt 0) {
 $memoryGuardBlock = $source.Substring($memoryGuardIndex, $memoryGuardEndIndex - $memoryGuardIndex)
 foreach ($forbidden in @("RunApplyNow", "RunRestore", "SetProcessWorkingSetSize", "EmptyWorkingSet", "PagingFiles", "powercfg", "TrySetMemoryPriority", "TrySetIoPriority", "NtSetInformationProcess", "SetProcessInformation")) {
     if ($memoryGuardBlock -like "*$forbidden*") {
-        throw "Memory Stability Guard must stay diagnostic/shadow in 0.8.2: $forbidden"
+        throw "Memory Stability Guard must stay diagnostic/shadow in 0.9.0: $forbidden"
     }
 }
 

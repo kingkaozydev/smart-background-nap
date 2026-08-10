@@ -17,6 +17,7 @@ using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Management;
 using Microsoft.Win32;
 #if NET9_0_OR_GREATER
 using System.Text.Json;
@@ -33,7 +34,7 @@ using Microsoft.Web.WebView2.Wpf;
 internal static class SmartBackgroundNap
 {
     private const string AppName = "Smart Background Nap";
-    private const string AppVersion = "0.8.2";
+    private const string AppVersion = "0.9.0";
     private const string CreatorLine = "Criado por KaozyKing | GitHub: kingkaozydev";
     private const string AutoTaskName = "SmartBackgroundNap";
     private const string TrayTaskName = "SmartBackgroundNapTray";
@@ -746,63 +747,7 @@ internal static class SmartBackgroundNap
         int maxMhz = registryMhz;
         List<RamModuleInfo> ramModules = new List<RamModuleInfo>();
 
-        try
-        {
-            string script = "$ErrorActionPreference='SilentlyContinue';" +
-                "Get-CimInstance Win32_Processor | Select-Object -First 1 | ForEach-Object { Write-Output ('CPUINFO=' + $_.NumberOfCores + '|' + $_.NumberOfLogicalProcessors + '|' + $_.MaxClockSpeed) };" +
-                "Get-CimInstance Win32_PhysicalMemory | ForEach-Object { Write-Output ('RAMDIMM=' + $_.Manufacturer + '|' + $_.PartNumber + '|' + $_.ConfiguredClockSpeed + '|' + $_.Capacity) };" +
-                "Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | Select-Object -First 1 | ForEach-Object { Write-Output ('GPU=' + $_.Name + '|' + $_.AdapterRAM + '|' + $_.DriverVersion + '|' + $_.CurrentHorizontalResolution + 'x' + $_.CurrentVerticalResolution + '@' + $_.CurrentRefreshRate) };" +
-                "Get-CimInstance Win32_OperatingSystem | Select-Object -First 1 | ForEach-Object { Write-Output ('OS=' + $_.Caption + '|' + $_.Version + '|' + $_.OSArchitecture) };";
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            RunResult result = RunHidden("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded, 7000);
-            string[] lines = result.Output.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string rawLine in lines)
-            {
-                string line = rawLine.Trim();
-                if (line.StartsWith("CPUINFO=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("CPUINFO=".Length).Split('|');
-                    if (parts.Length > 0) { cores = ParseInt(parts[0], cores); }
-                    if (parts.Length > 1) { threads = ParseInt(parts[1], threads); }
-                    if (parts.Length > 2) { maxMhz = ParseInt(parts[2], maxMhz); }
-                }
-                else if (line.StartsWith("RAMDIMM=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("RAMDIMM=".Length).Split('|');
-                    RamModuleInfo module = new RamModuleInfo();
-                    if (parts.Length > 0) { module.Manufacturer = CleanHardwareValue(parts[0]); }
-                    if (parts.Length > 1) { module.PartNumber = CleanHardwareValue(parts[1]); }
-                    if (parts.Length > 2) { module.SpeedMhz = ParseInt(parts[2], 0); }
-                    if (parts.Length > 3) { module.CapacityBytes = ParseUInt64(parts[3], 0); }
-                    ramModules.Add(module);
-                }
-                else if (line.StartsWith("GPU=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("GPU=".Length).Split('|');
-                    snapshot.Gpu = parts.Length > 0 ? CleanHardwareValue(parts[0]) : "";
-                    ulong adapterRam = parts.Length > 1 ? ParseUInt64(parts[1], 0) : 0;
-                    string driver = parts.Length > 2 ? CleanHardwareValue(parts[2]) : "";
-                    string display = parts.Length > 3 ? CleanHardwareValue(parts[3]) : "";
-                    ulong driverMemory = GetVideoMemoryBytes(snapshot.Gpu);
-                    if (driverMemory > adapterRam) { adapterRam = driverMemory; }
-                    snapshot.GpuDetail = BuildGpuDetail(snapshot.Gpu, adapterRam, driver, display);
-                }
-                else if (line.StartsWith("OS=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("OS=".Length).Split('|');
-                    string caption = parts.Length > 0 ? CleanHardwareValue(parts[0]) : "";
-                    string version = parts.Length > 1 ? CleanHardwareValue(parts[1]) : "";
-                    string architecture = parts.Length > 2 ? CleanHardwareValue(parts[2]) : "";
-                    snapshot.Os = caption;
-                    if (!String.IsNullOrWhiteSpace(version)) { snapshot.Os += " " + version; }
-                    if (!String.IsNullOrWhiteSpace(architecture)) { snapshot.Os += " " + architecture; }
-                    snapshot.Os = CleanHardwareValue(snapshot.Os);
-                }
-            }
-        }
-        catch
-        {
-        }
+        ProbeHardwareSnapshotWithWmi(snapshot, ramModules, ref cores, ref threads, ref maxMhz);
 
         if (String.IsNullOrWhiteSpace(snapshot.Gpu))
         {
@@ -835,6 +780,212 @@ internal static class SmartBackgroundNap
         return snapshot;
     }
 
+    private static void ProbeHardwareSnapshotWithWmi(HardwareSnapshot snapshot, List<RamModuleInfo> ramModules, ref int cores, ref int threads, ref int maxMhz)
+    {
+        ProbeProcessorWithWmi(ref cores, ref threads, ref maxMhz);
+        ProbeMemoryModulesWithWmi(ramModules);
+        ProbeGpuWithWmi(snapshot);
+        ProbeOsWithWmi(snapshot);
+    }
+
+    private static void ProbeProcessorWithWmi(ref int cores, ref int threads, ref int maxMhz)
+    {
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        cores = ReadManagementInt(item, "NumberOfCores", cores);
+                        threads = ReadManagementInt(item, "NumberOfLogicalProcessors", threads);
+                        maxMhz = ReadManagementInt(item, "MaxClockSpeed", maxMhz);
+                    }
+                    break;
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ProbeMemoryModulesWithWmi(List<RamModuleInfo> ramModules)
+    {
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Manufacturer, PartNumber, ConfiguredClockSpeed, Capacity FROM Win32_PhysicalMemory"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        RamModuleInfo module = new RamModuleInfo();
+                        module.Manufacturer = CleanHardwareValue(ReadManagementString(item, "Manufacturer"));
+                        module.PartNumber = CleanHardwareValue(ReadManagementString(item, "PartNumber"));
+                        module.SpeedMhz = ReadManagementInt(item, "ConfiguredClockSpeed", 0);
+                        module.CapacityBytes = ReadManagementUInt64(item, "Capacity", 0);
+                        ramModules.Add(module);
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ProbeGpuWithWmi(HardwareSnapshot snapshot)
+    {
+        try
+        {
+            string bestName = "";
+            string bestDriver = "";
+            string bestDisplay = "";
+            ulong bestMemory = 0;
+
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Name, AdapterRAM, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate FROM Win32_VideoController"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        string name = CleanHardwareValue(ReadManagementString(item, "Name"));
+                        ulong adapterRam = ReadManagementUInt64(item, "AdapterRAM", 0);
+                        if (String.IsNullOrWhiteSpace(name)) { continue; }
+                        if (String.IsNullOrWhiteSpace(bestName) || adapterRam >= bestMemory)
+                        {
+                            bestName = name;
+                            bestMemory = adapterRam;
+                            bestDriver = CleanHardwareValue(ReadManagementString(item, "DriverVersion"));
+                            bestDisplay = BuildWmiDisplayText(item);
+                        }
+                    }
+                }
+            }
+
+            if (!String.IsNullOrWhiteSpace(bestName))
+            {
+                snapshot.Gpu = bestName;
+                ulong driverMemory = GetVideoMemoryBytes(snapshot.Gpu);
+                if (driverMemory > bestMemory) { bestMemory = driverMemory; }
+                snapshot.GpuDetail = BuildGpuDetail(snapshot.Gpu, bestMemory, bestDriver, bestDisplay);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ProbeOsWithWmi(HardwareSnapshot snapshot)
+    {
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Caption, Version, OSArchitecture FROM Win32_OperatingSystem"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        string caption = CleanHardwareValue(ReadManagementString(item, "Caption"));
+                        string version = CleanHardwareValue(ReadManagementString(item, "Version"));
+                        string architecture = CleanHardwareValue(ReadManagementString(item, "OSArchitecture"));
+                        snapshot.Os = caption;
+                        if (!String.IsNullOrWhiteSpace(version)) { snapshot.Os += " " + version; }
+                        if (!String.IsNullOrWhiteSpace(architecture)) { snapshot.Os += " " + architecture; }
+                        snapshot.Os = CleanHardwareValue(snapshot.Os);
+                    }
+                    break;
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static string BuildWmiDisplayText(ManagementBaseObject item)
+    {
+        string width = ReadManagementString(item, "CurrentHorizontalResolution");
+        string height = ReadManagementString(item, "CurrentVerticalResolution");
+        string refresh = ReadManagementString(item, "CurrentRefreshRate");
+        if (String.IsNullOrWhiteSpace(width) || String.IsNullOrWhiteSpace(height)) { return ""; }
+        string display = width.Trim() + "x" + height.Trim();
+        if (!String.IsNullOrWhiteSpace(refresh)) { display += "@" + refresh.Trim(); }
+        return CleanHardwareValue(display);
+    }
+
+    private static string ReadManagementString(ManagementBaseObject item, string propertyName)
+    {
+        try
+        {
+            object value = item[propertyName];
+            return value == null ? "" : Convert.ToString(value, CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static int ReadManagementInt(ManagementBaseObject item, string propertyName, int fallback)
+    {
+        try
+        {
+            object value = item[propertyName];
+            if (value == null) { return fallback; }
+            if (value is int) { return (int)value; }
+            if (value is uint) { return unchecked((int)(uint)value); }
+            if (value is short) { return (short)value; }
+            if (value is ushort) { return (ushort)value; }
+            if (value is long)
+            {
+                long parsed = (long)value;
+                return parsed >= Int32.MinValue && parsed <= Int32.MaxValue ? (int)parsed : fallback;
+            }
+            if (value is ulong)
+            {
+                ulong parsed = (ulong)value;
+                return parsed <= Int32.MaxValue ? (int)parsed : fallback;
+            }
+            return ParseInt(Convert.ToString(value, CultureInfo.InvariantCulture), fallback);
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    private static ulong ReadManagementUInt64(ManagementBaseObject item, string propertyName, ulong fallback)
+    {
+        try
+        {
+            object value = item[propertyName];
+            if (value == null) { return fallback; }
+            if (value is ulong) { return (ulong)value; }
+            if (value is long)
+            {
+                long parsed = (long)value;
+                return parsed >= 0 ? (ulong)parsed : fallback;
+            }
+            if (value is uint) { return (uint)value; }
+            if (value is int)
+            {
+                int parsed = (int)value;
+                return parsed >= 0 ? (ulong)parsed : fallback;
+            }
+            return ParseUInt64(Convert.ToString(value, CultureInfo.InvariantCulture), fallback);
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
     private static void ApplyMemoryToHardwareSnapshot(HardwareSnapshot snapshot, MemorySnapshot memory)
     {
         if (snapshot == null) { return; }
@@ -13095,6 +13246,7 @@ internal static class SmartBackgroundNap
             state.HardwareMemoryLoad = hardware.MemoryLoad;
             state.HardwareCpuClockMhz = hardware.CpuClockCurrentMhz;
             state.HardwareCpuMaxMhz = hardware.CpuClockMaxMhz;
+            ApplySessionOptimizationSnapshot(state, scoreMeta, sessionAgent, rows);
             state.AppTimelines = BuildAppTimelines(rows);
             state.Rows = rows;
             state.Events = BuildEvents(autoInstalled, heartbeat, lastEventAge, nextPass, coreService);
@@ -13125,6 +13277,168 @@ internal static class SmartBackgroundNap
             state.PostUpdateItems = GetPostUpdateNoticeItems();
             state.Logo = GetLogoDataUri();
             return state;
+        }
+
+        private void ApplySessionOptimizationSnapshot(WebDashboardState state, ScoreMeta meta, SessionAgentSnapshot sessionAgent, List<WebManagerRow> rows)
+        {
+            if (state == null) { return; }
+            List<WebManagerRow> safeRows = rows ?? new List<WebManagerRow>();
+            string gameName = ResolveSessionOptimizationGameName(state, meta, sessionAgent, safeRows);
+            if (String.IsNullOrWhiteSpace(gameName)) { return; }
+
+            bool gameContext = IsMemoryStabilityGamingContext(sessionAgent) ||
+                (sessionAgent != null && sessionAgent.ForegroundIsGame) ||
+                (meta != null && (meta.NetworkUdpGuardActive || meta.CpuBoundAssistActive)) ||
+                safeRows.Any(IsDashboardGameRow);
+            if (!gameContext) { return; }
+
+            int appCount = Math.Max(0, state.AppCount);
+            int processCount = Math.Max(0, state.ProcessCount);
+            int cpuActions = CountRowsWithAction(safeRows, "P OK");
+            int memoryActions = CountRowsWithAction(safeRows, "M OK") + CountRowsWithAction(safeRows, "T OK");
+            int ioActions = CountRowsWithAction(safeRows, "IO OK");
+            int ecoActions = CountRowsWithAction(safeRows, "E OK");
+            int vramPressureRows = safeRows.Count(row => row != null && row.VramPressureActive);
+            bool cpuProtected = (meta != null && meta.CpuBoundAssistActive) || safeRows.Any(row => row != null && row.CpuBoundAssist) || cpuActions > 0;
+            bool networkReady = state.NetworkUdpGuard && !String.IsNullOrWhiteSpace(state.NetworkUdpGuardGame);
+            bool networkActive = state.NetworkUdpGuardActive && state.NetworkUdpGuardEndpoints > 0;
+            bool shaderReady = state.ShaderBoostEnabled && (!String.IsNullOrWhiteSpace(state.ShaderBoostGame) || state.ShaderBoostReadiness > 0 || state.ShaderBoostCacheLocatedCount > 0);
+            bool shaderBusy = IsActiveShaderWork(state.ShaderBoostSharedState) || IsActiveShaderWork(state.ShaderBoostCompilationState) || IsActiveShaderWork(state.ShaderBoostWarmupState);
+            bool loadShield = shaderBusy || (ioActions >= 2 && (state.ShaderBoostEnabled || shaderReady));
+            bool memoryPressure = state.MemoryStabilityRelevant ||
+                state.MemoryStabilityLowMemorySignal ||
+                String.Equals(state.MemoryStabilityState, "HighPressure", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(state.MemoryStabilityState, "CriticalPressure", StringComparison.OrdinalIgnoreCase);
+            double totalPhysicalMB = state.MemoryStabilityTotalPhysicalMB > 0 ? state.MemoryStabilityTotalPhysicalMB : state.HardwareRamTotalMB;
+            double reserveMB = ComputeSessionMemoryReserveMB(totalPhysicalMB);
+
+            int features = 0;
+            if (cpuProtected) { features++; }
+            if (reserveMB > 0 || memoryPressure || memoryActions > 0) { features++; }
+            if (networkReady || networkActive) { features++; }
+            if (shaderReady || shaderBusy) { features++; }
+            if (loadShield || ioActions > 0) { features++; }
+            if (appCount > 0 || processCount > 0 || ecoActions > 0) { features++; }
+
+            state.SessionOptimizationActive = true;
+            state.SessionOptimizationGame = gameName;
+            state.SessionOptimizationFeatureCount = features;
+            state.SessionOptimizationAppCount = appCount;
+            state.SessionOptimizationProcessCount = processCount;
+            state.SessionOptimizationMemoryReserveMB = reserveMB;
+            state.SessionOptimizationMemoryPressure = state.MemoryStabilityState ?? "";
+            state.SessionOptimizationLoadShieldActive = loadShield;
+            state.SessionOptimizationLoadShieldReason = shaderBusy ? "shader-work" : (ioActions > 0 ? "io-pressure" : "");
+            state.SessionOptimizationCpuState = cpuProtected ? "Protected" : "Monitoring";
+            state.SessionOptimizationMemoryState = memoryPressure ? "Protected" : (reserveMB > 0 ? "Reserve" : "Monitoring");
+            state.SessionOptimizationNetworkState = networkActive ? "Active" : (networkReady ? "Ready" : "Waiting");
+            state.SessionOptimizationShaderState = shaderBusy ? "Preparing" : (shaderReady ? "Tracking" : "Waiting");
+            state.SessionOptimizationStorageState = loadShield ? "Protected" : (ioActions > 0 ? "Controlled" : "Normal");
+            state.SessionOptimizationBackgroundState = appCount > 0 ? "Controlled" : "Monitoring";
+            state.SessionOptimizationAdaptiveIntensity = ResolveSessionAdaptiveIntensity(memoryPressure, loadShield, cpuProtected, networkActive, vramPressureRows, appCount);
+            state.SessionOptimizationAdaptiveReason = BuildSessionAdaptiveReason(memoryPressure, loadShield, cpuProtected, networkActive, vramPressureRows);
+        }
+
+        private static string ResolveSessionOptimizationGameName(WebDashboardState state, ScoreMeta meta, SessionAgentSnapshot sessionAgent, List<WebManagerRow> rows)
+        {
+            List<string> candidates = new List<string>();
+            if (meta != null)
+            {
+                candidates.Add(meta.NetworkUdpGuardGame);
+                candidates.Add(meta.CpuBoundAssistGame);
+                candidates.Add(meta.RadarTop);
+            }
+            if (state != null)
+            {
+                candidates.Add(state.NetworkUdpGuardGame);
+                candidates.Add(state.CpuBoundAssistGame);
+                candidates.Add(state.ShaderBoostGame);
+                candidates.Add(state.IntentName);
+            }
+            if (sessionAgent != null && (sessionAgent.ForegroundIsGame || IsMemoryStabilityGamingContext(sessionAgent)))
+            {
+                string foreground = NormalizeSessionGameCandidate(sessionAgent.ForegroundProcessName, sessionAgent.ForegroundPath);
+                if (!String.IsNullOrWhiteSpace(foreground)) { return foreground; }
+            }
+            foreach (WebManagerRow row in rows ?? new List<WebManagerRow>())
+            {
+                if (row == null || !IsDashboardGameRow(row)) { continue; }
+                string fromRow = NormalizeSessionGameCandidate(String.IsNullOrWhiteSpace(row.ProcessName) ? row.Name : row.ProcessName, row.Path);
+                if (!String.IsNullOrWhiteSpace(fromRow)) { return fromRow; }
+            }
+            foreach (string candidate in candidates)
+            {
+                string normalized = NormalizeSessionGameCandidate(candidate, "");
+                if (!String.IsNullOrWhiteSpace(normalized)) { return normalized; }
+            }
+            return "";
+        }
+
+        private static string NormalizeSessionGameCandidate(string processName, string path)
+        {
+            string clean = CleanGameDisplayName(processName);
+            if (String.IsNullOrWhiteSpace(clean) || IsBlockedNetworkUdpGameName(clean)) { return ""; }
+            if (clean.Equals("discovery", StringComparison.OrdinalIgnoreCase) && PathHasDashboardGameFragment(path)) { return "THE FINALS"; }
+            if (IsDashboardGameProcessName(clean) || PathHasDashboardGameFragment(path)) { return FriendlySessionGameName(clean); }
+            return "";
+        }
+
+        private static string FriendlySessionGameName(string cleanName)
+        {
+            string clean = CleanGameDisplayName(cleanName);
+            if (clean.Equals("discovery", StringComparison.OrdinalIgnoreCase)) { return "THE FINALS"; }
+            if (String.IsNullOrWhiteSpace(clean)) { return ""; }
+            return clean;
+        }
+
+        private static int CountRowsWithAction(List<WebManagerRow> rows, string token)
+        {
+            if (rows == null || String.IsNullOrWhiteSpace(token)) { return 0; }
+            return rows.Count(row => row != null && (row.Action ?? "").IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsActiveShaderWork(string value)
+        {
+            string text = (value ?? "").Trim().ToLowerInvariant();
+            if (String.IsNullOrWhiteSpace(text)) { return false; }
+            return text.IndexOf("prepar", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("warm", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("compil", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("refresh", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("loading", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("rebuild", StringComparison.Ordinal) >= 0;
+        }
+
+        private static double ComputeSessionMemoryReserveMB(double totalPhysicalMB)
+        {
+            if (totalPhysicalMB <= 0) { return 0; }
+            double reserve;
+            if (totalPhysicalMB <= 6144) { reserve = 768; }
+            else if (totalPhysicalMB <= 9216) { reserve = 1280; }
+            else if (totalPhysicalMB <= 18432) { reserve = 1536; }
+            else if (totalPhysicalMB <= 32768) { reserve = 2048; }
+            else { reserve = 3072; }
+            reserve = Math.Min(reserve, totalPhysicalMB * 0.18);
+            return Math.Round(Math.Max(512, reserve), 1);
+        }
+
+        private static string ResolveSessionAdaptiveIntensity(bool memoryPressure, bool loadShield, bool cpuProtected, bool networkActive, int vramPressureRows, int appCount)
+        {
+            if (memoryPressure || vramPressureRows > 0 || (loadShield && appCount >= 6)) { return "Deep"; }
+            if (loadShield || cpuProtected || networkActive || appCount >= 4) { return "Balanced"; }
+            return "Light";
+        }
+
+        private static string BuildSessionAdaptiveReason(bool memoryPressure, bool loadShield, bool cpuProtected, bool networkActive, int vramPressureRows)
+        {
+            List<string> reasons = new List<string>();
+            if (memoryPressure) { reasons.Add("memory-pressure"); }
+            if (vramPressureRows > 0) { reasons.Add("vram-priority"); }
+            if (loadShield) { reasons.Add("load-shield"); }
+            if (cpuProtected) { reasons.Add("cpu-bound"); }
+            if (networkActive) { reasons.Add("zero-ping"); }
+            if (reasons.Count == 0) { reasons.Add("game-session"); }
+            return String.Join("+", reasons);
         }
 
         private void ReconcileNetworkUdpGuardMeta(ScoreMeta meta, List<WebManagerRow> rows, bool enabled)
@@ -14488,6 +14802,23 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             public bool LowImpactRuntimeActive { get; set; }
             public string LowImpactRuntimeReason { get; set; }
             public int LowImpactRuntimeCadenceSeconds { get; set; }
+            public bool SessionOptimizationActive { get; set; }
+            public string SessionOptimizationGame { get; set; }
+            public int SessionOptimizationFeatureCount { get; set; }
+            public int SessionOptimizationAppCount { get; set; }
+            public int SessionOptimizationProcessCount { get; set; }
+            public double SessionOptimizationMemoryReserveMB { get; set; }
+            public string SessionOptimizationMemoryPressure { get; set; }
+            public bool SessionOptimizationLoadShieldActive { get; set; }
+            public string SessionOptimizationLoadShieldReason { get; set; }
+            public string SessionOptimizationCpuState { get; set; }
+            public string SessionOptimizationMemoryState { get; set; }
+            public string SessionOptimizationNetworkState { get; set; }
+            public string SessionOptimizationShaderState { get; set; }
+            public string SessionOptimizationStorageState { get; set; }
+            public string SessionOptimizationBackgroundState { get; set; }
+            public string SessionOptimizationAdaptiveIntensity { get; set; }
+            public string SessionOptimizationAdaptiveReason { get; set; }
             public bool SessionAgentAvailable { get; set; }
             public string SessionAgentHealth { get; set; }
             public string SessionAgentState { get; set; }
@@ -20197,6 +20528,3 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
         }
     }
 }
-
-
-

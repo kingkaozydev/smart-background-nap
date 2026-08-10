@@ -2,7 +2,13 @@ param(
     [string]$Configuration = "Release",
     [string]$DotNetPath,
     [string]$BuildDataRoot,
-    [switch]$NoRootCopy
+    [switch]$NoRootCopy,
+    [switch]$SignArtifacts,
+    [string]$SignToolPath,
+    [string]$SigningCertificateThumbprint,
+    [string]$SigningCertificatePath,
+    [string]$SigningCertificatePassword,
+    [string]$TimestampUrl
 )
 
 $ErrorActionPreference = "Stop"
@@ -130,17 +136,43 @@ if (-not (Test-Path -LiteralPath $publishedExe)) {
     throw "Published EXE not found: $publishedExe"
 }
 
+$signingRequested = $SignArtifacts -or $env:SMART_NAP_SIGN_ARTIFACTS -eq "1"
+if ($signingRequested) {
+    $signScript = Join-Path $PSScriptRoot "sign-release-artifacts.ps1"
+    if (-not (Test-Path -LiteralPath $signScript)) {
+        throw "Signing script not found: $signScript"
+    }
+    $signArgs = @{
+        ArtifactPath = @($publishedExe)
+    }
+    if ($SignToolPath) { $signArgs.SignToolPath = $SignToolPath }
+    if ($SigningCertificateThumbprint) { $signArgs.CertificateThumbprint = $SigningCertificateThumbprint }
+    if ($SigningCertificatePath) { $signArgs.CertificatePath = $SigningCertificatePath }
+    if ($SigningCertificatePassword) { $signArgs.CertificatePassword = $SigningCertificatePassword }
+    if ($TimestampUrl) { $signArgs.TimestampUrl = $TimestampUrl }
+    & $signScript @signArgs | Out-Null
+}
+
 $rootExe = Join-Path $projectRoot "SmartBackgroundNap.exe"
 if (-not $NoRootCopy) {
     Copy-Item -LiteralPath $publishedExe -Destination $rootExe -Force
 }
 
+$manifestPath = Join-Path $publishDir "SmartBackgroundNap.release-manifest.json"
+$manifestScript = Join-Path $PSScriptRoot "new-release-manifest.ps1"
+if (Test-Path -LiteralPath $manifestScript) {
+    & $manifestScript -ArtifactPath @($publishedExe) -OutputPath $manifestPath -ProductVersion (Select-String -Path (Join-Path $projectRoot "src\SmartBackgroundNap.cs") -Pattern 'private const string AppVersion = "([^"]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -First 1) | Out-Null
+}
+
+$signature = Get-AuthenticodeSignature -LiteralPath $publishedExe
 [pscustomobject]@{
     Target = "net9.0-windows"
     DotNet = $dotnet
     BuildDataRoot = $buildDataRoot
     PublishedExe = $publishedExe
     RootExe = if ($NoRootCopy) { "" } else { $rootExe }
+    ReleaseManifest = if (Test-Path -LiteralPath $manifestPath) { $manifestPath } else { "" }
     SizeKB = [math]::Round((Get-Item -LiteralPath $publishedExe).Length / 1KB, 1)
     SHA256 = (Get-FileHash -LiteralPath $publishedExe -Algorithm SHA256).Hash
+    SignatureStatus = $signature.Status
 }

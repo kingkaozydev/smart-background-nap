@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.0 - 2026-08-10
+
+- Added the first Session Orchestrator UI contract: the dashboard now derives an optimized-session snapshot from existing game, Zero Ping, ShaderBoost, CPU-bound, memory, I/O, VRAM and background-app signals instead of adding separate permanent module cards.
+- Added a compact `Sessao otimizada` strip inside Estado do motor for active game sessions, surfacing CPU, RAM reserve, Zero Ping, shader/cache, I/O and background coordination only when a real game context is present.
+- Added a contextual session detail modal with the same modal stack used by the Games library, so session details open above existing popups without reintroducing hidden-behind-dialog bugs.
+- Exposed Performance Reserve as a visual session margin based on detected physical RAM, without reserving memory or changing pagefile behavior.
+- Surfaced Load Shield as a temporary session state when shader/loading or I/O pressure is already visible through existing engine signals.
+- Improved Adaptive Aggression visibility in the app manager: apps on Auto can now show the current automatic tier, such as `Forte agora`, with a short reason without changing the selected control.
+- Removed the PowerShell `-EncodedCommand` hardware probe and moved CPU/RAM/GPU/OS collection to native .NET WMI queries through `System.Management`.
+- Added release-hardening support to the .NET 9 build pipeline: optional Authenticode signing, signature verification output, and generated release manifests with SHA-256 and signature metadata.
+- Added anti-false-positive documentation for the 0.8.2 baseline and the staged hardening plan, preserving features while reducing suspicious implementation patterns.
+- Kept Memory Stability Guard diagnostic/shadow behavior intact and avoided new process, Registry, power, affinity, pagefile, working-set or Windows tweak actions in this release.
+- Added launcher regression coverage for the Session Orchestrator, Performance Reserve, Load Shield, Adaptive Aggression, signing/release metadata hooks and hardware-probe hardening.
+
 ## 0.8.2 - 2026-08-08
 
 - Softened the preventive Game VRAM Priority path so it only targets unrelated browser/launcher helpers with real GPU or VRAM activity instead of memory-only background apps.
