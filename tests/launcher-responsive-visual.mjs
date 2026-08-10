@@ -26,6 +26,8 @@ const scenarios = [
   { name: "dashboard-timeline-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", scrollTop: 2700 },
   { name: "dashboard-1600x900", width: 1600, height: 900, dpr: 1, view: "dashboard" },
   { name: "dashboard-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard" },
+  { name: "dashboard-light-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", statePatch: { ThemeMode: "light" } },
+  { name: "dashboard-dark-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", statePatch: { ThemeMode: "dark" } },
   {
     name: "dashboard-activity-resources-idle-1920x1080",
     width: 1920,
@@ -141,7 +143,8 @@ const scenarios = [
 
 const mockState = {
   Language: "pt-BR",
-  AppVersion: "0.7.0",
+  AppVersion: "0.9.1",
+  ThemeMode: "system",
   Creator: "KaozyKing",
   Logo: logoDataUrl,
   Title: "Controle em tempo real",
@@ -436,6 +439,7 @@ async function runScenario(client, scenario) {
     }
   }
   window.__scenarioName = ${JSON.stringify(scenario.name)};
+  window.__expectedTheme = ${JSON.stringify(scenario.statePatch?.ThemeMode || "")};
   smartNapUpdate(state);
   showView(${JSON.stringify(scenario.view || "dashboard")});
   window.__expectEnergyPrompt = ${JSON.stringify(scenario.modal || "")} === "energyPrompt";
@@ -485,6 +489,17 @@ window.validateResponsivePage = function(){
     return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
   };
   const rootStyle = getComputedStyle(document.documentElement);
+  const expectedTheme = window.__expectedTheme || "";
+  if (expectedTheme === "light" || expectedTheme === "dark") {
+    const actualTheme = document.documentElement.dataset.theme;
+    const actualPreference = document.documentElement.dataset.themePreference;
+    if (actualPreference !== expectedTheme || actualTheme !== expectedTheme) {
+      errors.push("theme did not resolve to " + expectedTheme + ": preference=" + actualPreference + " actual=" + actualTheme);
+    }
+  }
+  const canvasToken = rootStyle.getPropertyValue("--bg-canvas").trim();
+  const accentToken = rootStyle.getPropertyValue("--accent-primary").trim();
+  if (!canvasToken || !accentToken) errors.push("theme color tokens missing");
   const motionToken = rootStyle.getPropertyValue("--motion-standard").trim();
   if (!motionToken) errors.push("motion tokens missing");
   const bodyAmbient = getComputedStyle(document.body, "::before").animationName;

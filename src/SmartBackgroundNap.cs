@@ -34,7 +34,7 @@ using Microsoft.Web.WebView2.Wpf;
 internal static class SmartBackgroundNap
 {
     private const string AppName = "Smart Background Nap";
-    private const string AppVersion = "0.9.0";
+    private const string AppVersion = "0.9.1";
     private const string CreatorLine = "Criado por KaozyKing | GitHub: kingkaozydev";
     private const string AutoTaskName = "SmartBackgroundNap";
     private const string TrayTaskName = "SmartBackgroundNapTray";
@@ -92,6 +92,7 @@ internal static class SmartBackgroundNap
     private static string uiSettingsPath;
     private static string learningSettingsPath;
     private static string uiLanguage;
+    private static string uiThemeMode;
     private static string outputsPath;
     private static string logPath;
     private static string scorePath;
@@ -571,6 +572,7 @@ internal static class SmartBackgroundNap
         uiSettingsPath = Path.Combine(appRoot, "ui-settings.json");
         learningSettingsPath = Path.Combine(appRoot, "smart-learning.settings.json");
         uiLanguage = LoadUiLanguage();
+        uiThemeMode = LoadUiThemeMode();
         outputsPath = Path.Combine(appRoot, "outputs");
         logPath = Path.Combine(outputsPath, "background-nap-auto.log");
         scorePath = Path.Combine(outputsPath, "background-nap-score-latest.json");
@@ -1672,6 +1674,23 @@ internal static class SmartBackgroundNap
         return "";
     }
 
+    private static string NormalizeUiThemeMode(string value)
+    {
+        if (String.IsNullOrWhiteSpace(value)) { return "system"; }
+        string mode = value.Trim().ToLowerInvariant();
+        if (String.Equals(mode, "light", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(mode, "claro", StringComparison.OrdinalIgnoreCase))
+        {
+            return "light";
+        }
+        if (String.Equals(mode, "dark", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(mode, "escuro", StringComparison.OrdinalIgnoreCase))
+        {
+            return "dark";
+        }
+        return "system";
+    }
+
     private static bool TryReadJsonMapStrict(string path, out IDictionary<string, object> map)
     {
         map = null;
@@ -1829,6 +1848,21 @@ internal static class SmartBackgroundNap
         uiLanguage = normalized;
         IDictionary<string, object> settings = LoadUiSettings();
         settings["Language"] = normalized;
+        SaveUiSettings(settings);
+    }
+
+    private static string LoadUiThemeMode()
+    {
+        return NormalizeUiThemeMode(GetUiSettingString("ThemeMode"));
+    }
+
+    private static void SaveUiThemeMode(string themeMode)
+    {
+        string normalized = NormalizeUiThemeMode(themeMode);
+        uiThemeMode = normalized;
+        IDictionary<string, object> settings = LoadUiSettings();
+        settings["ThemeMode"] = normalized;
+        settings["ThemeModeChangedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
         SaveUiSettings(settings);
     }
 
@@ -11364,6 +11398,12 @@ internal static class SmartBackgroundNap
                     SendState();
                     return;
                 }
+                if (String.Equals(action, "setThemeMode", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveUiThemeMode(GetString(message, "themeMode"));
+                    SendState();
+                    return;
+                }
                 if (String.Equals(action, "dragStart", StringComparison.OrdinalIgnoreCase))
                 {
                     BeginWebDrag(message);
@@ -12984,6 +13024,7 @@ internal static class SmartBackgroundNap
             state.AppVersion = AppVersion;
             state.Creator = CreatorLine;
             state.Language = String.IsNullOrWhiteSpace(uiLanguage) ? "" : uiLanguage;
+            state.ThemeMode = String.IsNullOrWhiteSpace(uiThemeMode) ? "system" : uiThemeMode;
             state.FirstRun = String.IsNullOrWhiteSpace(uiLanguage);
             state.LowImpactRuntimeAvailable = true;
             state.LowImpactRuntimeActive = lowImpactRuntimeActive;
@@ -14626,6 +14667,7 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             public string AppVersion { get; set; }
             public string Creator { get; set; }
             public string Language { get; set; }
+            public string ThemeMode { get; set; }
             public bool FirstRun { get; set; }
             public bool AutoMode { get; set; }
             public bool Startup { get; set; }

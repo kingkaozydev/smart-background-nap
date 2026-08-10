@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.1 - 2026-08-10
+
+- Added a real Smart Nap appearance system with `Sistema`, `Claro` and `Escuro` modes, persisted through the existing UI settings file and synchronized with the launcher state.
+- Added first-paint theme bootstrapping in the dashboard so the selected/system appearance is applied before the CSS loads, avoiding a light/dark flash during startup.
+- Introduced semantic color tokens for canvas, sidebar, surfaces, text hierarchy, borders, accent, status colors, shadows and modal materials.
+- Refined the dark theme toward a more neutral premium base while preserving the current dashboard composition, card rhythm, sidebar, topbar, modals, Games library, Session Summary and Log Register structure.
+- Added a separately designed light theme with a silver-gray canvas, white elevated surfaces, subtle borders, quiet shadows and the same Smart Nap orange identity.
+- Added an Appearance control to the existing settings/language modal using the current segmented-control language, without creating a new page or redesigning the shell.
+- Mapped existing launcher colors to semantic tokens so future visual work can use `--text-primary`, `--bg-surface`, `--accent-primary`, `--status-success` and related variables instead of spreading new hardcoded theme colors.
+- Preserved the Log Register layout, height model, normal-flow cards and container-query behavior; this release only rethemes its surfaces, text, badges and scrollbars.
+- Added regression coverage for the 0.9.1 version bump, theme persistence, launcher state contract, theme bootstrap, theme options and no-`transition: all` guard.
+- No engine behavior, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets, game detection, Windows optimizations or service contracts were changed by this release.
+
 ## 0.9.0 - 2026-08-10
 
 - Added the first Session Orchestrator UI contract: the dashboard now derives an optimized-session snapshot from existing game, Zero Ping, ShaderBoost, CPU-bound, memory, I/O, VRAM and background-app signals instead of adding separate permanent module cards.

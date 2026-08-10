@@ -52,7 +52,12 @@ function Assert-DashboardContains {
     }
 }
 
-Assert-Contains 'private const string AppVersion = "0.9.0"' "Launcher version was not bumped to 0.9.0."
+Assert-Contains 'private const string AppVersion = "0.9.1"' "Launcher version was not bumped to 0.9.1."
+Assert-Contains "NormalizeUiThemeMode" "Theme mode normalization is missing."
+Assert-Contains "LoadUiThemeMode" "Theme mode persistence loader is missing."
+Assert-Contains "SaveUiThemeMode" "Theme mode persistence saver is missing."
+Assert-Contains 'state.ThemeMode = String.IsNullOrWhiteSpace(uiThemeMode) ? "system" : uiThemeMode;' "Dashboard state must expose the persisted appearance preference."
+Assert-Contains 'String.Equals(action, "setThemeMode", StringComparison.OrdinalIgnoreCase)' "Launcher IPC must accept appearance preference changes."
 Assert-Contains 'private const string MemoryStabilityGuardMode = "Shadow"' "Memory Stability Guard must start in shadow mode."
 Assert-Contains "CreateMemoryResourceNotification" "Memory Stability Guard must include Windows low-memory notification support."
 Assert-Contains "QueryMemoryResourceNotification" "Memory Stability Guard must query Windows low-memory notifications."

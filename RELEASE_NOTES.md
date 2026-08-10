@@ -1,54 +1,42 @@
-Smart Nap 0.9.0 Session Orchestrator and Hardening Update
+Smart Nap 0.9.1 Premium Color System Update
 
 Highlights:
-- Introduces the first coordinated session layer for Smart Nap: active games now surface as an optimized session instead of a pile of independent module cards.
-- Estado do motor can show the detected game, protected app count, coordinated resource count, CPU state, RAM reserve, Zero Ping state, ShaderBoost/cache state and I/O state in one compact strip.
-- The new session detail modal explains how CPU, memory, network, shaders, I/O and background containment are being coordinated, using the existing premium modal stack.
-- Performance Reserve is now visible as a session margin derived from the user's real physical RAM. It is informational in this release and does not reserve memory or change pagefile behavior.
-- Load Shield is surfaced only when existing shader/loading or I/O signals justify it. No fake progress bars, no permanent card, no extra polling loop.
-- Adaptive Aggression is clearer in the app manager: Auto remains the selected control, but the UI can show the current automatic tier, such as `Forte agora`, with the reason behind the decision.
-- The Memory Stability Guard remains diagnostic/shadow. This release does not add new permanent Windows tweaks, process-affinity locks, Registry changes, pagefile changes, or aggressive working-set trimming.
-- The hardware profile probe no longer uses PowerShell `-EncodedCommand`; CPU, RAM modules, GPU and OS are collected through native .NET WMI queries.
-- The build pipeline now supports optional Authenticode signing and emits a release manifest with SHA-256 and signature metadata for the final artifact.
+- Adds a real appearance system with `Sistema`, `Claro` and `Escuro`.
+- Keeps the current Smart Nap composition intact: no dashboard redesign, no Log Register layout change, no game-library flow change and no engine behavior change.
+- Introduces semantic design tokens for canvas, sidebar, surfaces, raised surfaces, hover states, text hierarchy, borders, accent, status colors, shadows and modal materials.
+- Refines Dark Mode with a deeper neutral base, quieter borders, controlled orange accent and less gamer-blue surface noise.
+- Adds a separately designed Light Mode with a silver-gray canvas, white elevated surfaces, subtle borders and soft desktop-style shadows.
+- Applies the Smart Nap orange identity through `#FF9500` / `#FF9F0A` style tokens instead of scattering orange across every component.
+- Adds first-paint theme bootstrapping so the selected/system appearance is applied before the dashboard CSS loads.
+- Adds an Appearance selector inside the existing settings/language modal using the current segmented-control language.
+- Persists the theme preference through the existing `ui-settings.json` path and exposes it through the launcher state as `ThemeMode`.
+- Keeps `Sistema` tied to the Windows color scheme through `prefers-color-scheme`, updating the resolved theme without restarting when the shell supports it.
 
-Session experience:
-- Normal use stays quiet: no optimized-session strip appears when no real game context is detected.
-- During a game, the dashboard can summarize the session as one coordinated system.
-- When memory pressure or loading protection becomes relevant, the dashboard shows a short contextual notice and the details stay one click away.
-- The session modal is read-only for now, so it cannot accidentally alter the engine or override existing user choices.
+Visual scope:
+- Canvas, sidebar, topbar controls, core panels, cards, buttons, modal overlays, Games library surfaces, Session Summary, Optimization Center, scrollbars and Log Register surfaces now resolve through theme tokens.
+- Light Mode keeps game cover cards image-led instead of turning the library into a plain white web page.
+- Log Register was rethemed only by colors, borders, text, badges and scrollbars. Its normal-flow layout, container queries, no-overlap model and row heights were not changed.
+- Theme transitions target `background-color`, `border-color`, `color` and `box-shadow`; no global `transition: all` was added.
+- Reduced-motion users keep theme changes without extra movement.
 
-False-positive hardening:
-- Removed the most suspicious hardware-collection path: `powershell.exe -ExecutionPolicy Bypass -EncodedCommand`.
-- Added `System.Management` to support native WMI hardware queries without changing the displayed hardware semantics.
-- Added `build\sign-release-artifacts.ps1` for future production signing with timestamp and verification.
-- Added `build\new-release-manifest.ps1` so release artifacts can be audited by hash and Authenticode status.
-- Preserved the 0.8.2 false-positive baseline and the staged anti-false-positive hardening plan under `docs\security`.
-- No antivirus exclusions, Defender/Kaspersky bypass, hidden process behavior, packing, obfuscation, or feature removal was added.
-
-Runtime safety model:
-- No driver changes.
-- No DNS, IP, Winsock, adapter, or firewall rewrites.
-- No global Windows memory tweak.
-- No pagefile or Registry changes for the new session layer.
-- No process kill.
-- No new CPU affinity path.
-- No optimistic UI state for critical controls.
-- Existing CPU/RAM/I/O/EcoQoS/Zero Ping/ShaderBoost behavior is preserved.
+Safety model:
+- No CPU/RAM/I/O/EcoQoS behavior changed.
+- No Zero Ping, ShaderBoost, CPU-Bound Assist, Live Guard, Game VRAM Priority, presets, game detection, power plan, Registry, Windows optimization, service or IPC contract changed.
+- No new Windows tweak was added.
+- No Log Register geometry, virtualizer, scroll behavior, event model or row layout changed.
+- No installer or updater behavior changed beyond the versioned build artifact.
 
 Validation performed:
-- Engine regression guard passed.
 - Launcher regression guard passed.
 - Launcher responsive guard passed.
-- Launcher responsive visual guard passed in 39 scenarios.
-- `git diff --check` passed with only Windows LF/CRLF normalization warnings.
+- Engine regression guard passed.
+- Launcher responsive visual guard passed in 41 scenarios, including explicit Light and Dark dashboard screenshots.
+- `git diff --check` passed with only existing Windows LF/CRLF normalization warnings.
 - Build validation passed with `build\build-net9.ps1 -NoRootCopy`.
 - Final build completed with `build\build-net9.ps1`.
-- Installed build verified in `%LOCALAPPDATA%\Programs\SmartBackgroundNap`.
-- Core Service verified running as `SmartSNAPCoreService` with health `Healthy`.
-- Session Agent repaired and verified as `0.9.0`, enabled and observing.
-- Kaspersky OpenTIP for the hardened candidate hash was previously checked by the user and reported `Not categorized` with no detection names.
 
 Executable:
 - `SmartBackgroundNap.exe`
-- SHA256: `CBE9B50C0E677D40C60B6455D4BC0D65FBB4F97F9EC422CB58B12F22F14DE2BE`
-- Authenticode: `NotSigned` in this free/local build. Signing hooks are now prepared for a future certificate-backed production build.
+- Version: `0.9.1`
+- SHA256: `6B2E478EE92A2D7E553E0EA5860850AB4D446AE6A71232A60F3538AA2B5341D7`
+- Authenticode: `NotSigned` in this free/local build. The signing hooks from 0.9.0 remain prepared for a future certificate-backed production build.

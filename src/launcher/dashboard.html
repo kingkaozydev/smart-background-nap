@@ -3,6 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<script>
+(function(){
+  const key="smartNap.themeMode";
+  const normalize=value=>{
+    const mode=String(value||"system").toLowerCase();
+    return mode==="light"||mode==="dark"||mode==="system"?mode:"system";
+  };
+  const system=()=>{
+    try{ return window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"; }
+    catch(_){ return "dark"; }
+  };
+  let preference="system";
+  try{ preference=normalize(localStorage.getItem(key)); }catch(_){}
+  const resolved=preference==="system"?system():preference;
+  document.documentElement.dataset.themePreference=preference;
+  document.documentElement.dataset.theme=resolved;
+  document.documentElement.style.colorScheme=resolved;
+})();
+</script>
 <style>
 :root{
   color-scheme:dark;
@@ -6018,6 +6037,746 @@ body.state-processing .ring:after{
   .logEventStableTitle{font-size:12.9px!important;line-height:1.28!important}
   .logEventStableSummary{font-size:11.2px!important;line-height:1.38!important}
 }
+/* v0.9.1 color system: Apple-like neutral themes without changing component geometry. */
+:root{
+  --theme-fast:180ms;
+  --theme-normal:240ms;
+  --theme-ease:cubic-bezier(.2,.8,.2,1);
+}
+html[data-theme="dark"]{
+  color-scheme:dark;
+  --bg-canvas:#0b0b0d;
+  --bg-sidebar:#111113;
+  --bg-surface:#161618;
+  --bg-surface-secondary:#1c1c1e;
+  --bg-surface-raised:#222225;
+  --bg-surface-hover:#28282b;
+  --text-primary:rgba(255,255,255,.94);
+  --text-secondary:rgba(255,255,255,.64);
+  --text-tertiary:rgba(255,255,255,.42);
+  --text-disabled:rgba(255,255,255,.26);
+  --border-subtle:rgba(255,255,255,.055);
+  --border-default:rgba(255,255,255,.08);
+  --border-strong:rgba(255,255,255,.13);
+  --accent-primary:#ff9f0a;
+  --accent-primary-hover:#ffb340;
+  --accent-primary-pressed:#e58f09;
+  --accent-primary-soft:rgba(255,159,10,.12);
+  --accent-primary-border:rgba(255,159,10,.26);
+  --accent-primary-text:#ffd18a;
+  --status-info:#0a84ff;
+  --status-success:#30d158;
+  --status-warning:#ffd60a;
+  --status-error:#ff453a;
+  --status-purple:#bf5af2;
+  --status-indigo:#5e5ce6;
+  --shadow-small:0 1px 2px rgba(0,0,0,.24);
+  --shadow-medium:0 14px 38px rgba(0,0,0,.28);
+  --shadow-large:0 24px 70px rgba(0,0,0,.42);
+  --material-topbar:rgba(18,18,20,.72);
+  --material-modal:rgba(28,28,30,.96);
+  --material-overlay:rgba(0,0,0,.50);
+  --sbn-bg:var(--bg-canvas);
+  --sbn-bg-soft:#101012;
+  --sbn-surface:color-mix(in srgb,var(--bg-surface) 78%, transparent);
+  --sbn-surface-strong:color-mix(in srgb,var(--bg-surface-secondary) 84%, transparent);
+  --sbn-border:var(--border-default);
+  --sbn-border-hot:var(--accent-primary-border);
+  --sbn-border-ok:rgba(48,209,88,.28);
+  --sbn-text:var(--text-primary);
+  --sbn-sub:var(--text-secondary);
+  --sbn-muted:var(--text-tertiary);
+  --sbn-orange:var(--accent-primary);
+  --sbn-orange-2:var(--accent-primary-pressed);
+  --sbn-green:var(--status-success);
+  --sbn-cyan:#64d2ff;
+  --sbn-blue:var(--status-info);
+  --sbn-purple:var(--status-purple);
+  --sbn-red:var(--status-error);
+  --sbn-shadow:var(--shadow-large);
+  --sbn-shadow-soft:var(--shadow-medium);
+  --bg:var(--bg-canvas);
+  --rail:var(--bg-sidebar);
+  --panel:var(--bg-surface);
+  --panel2:var(--bg-surface-secondary);
+  --line:var(--border-default);
+  --text:var(--text-primary);
+  --soft:var(--text-secondary);
+  --muted:var(--text-tertiary);
+  --amber:var(--accent-primary);
+  --green:var(--status-success);
+  --blue:var(--status-info);
+  --violet:var(--status-purple);
+  --red:var(--status-error);
+}
+html[data-theme="light"]{
+  color-scheme:light;
+  --bg-canvas:#f5f5f7;
+  --bg-sidebar:#fafafc;
+  --bg-surface:#ffffff;
+  --bg-surface-secondary:#f9f9fb;
+  --bg-surface-raised:#ffffff;
+  --bg-surface-hover:#f0f0f2;
+  --text-primary:#1d1d1f;
+  --text-secondary:rgba(29,29,31,.64);
+  --text-tertiary:rgba(29,29,31,.44);
+  --text-disabled:rgba(29,29,31,.28);
+  --border-subtle:rgba(0,0,0,.045);
+  --border-default:rgba(0,0,0,.075);
+  --border-strong:rgba(0,0,0,.12);
+  --accent-primary:#ff9500;
+  --accent-primary-hover:#ffab2e;
+  --accent-primary-pressed:#d97700;
+  --accent-primary-soft:rgba(255,149,0,.10);
+  --accent-primary-border:rgba(255,149,0,.22);
+  --accent-primary-text:#b86200;
+  --status-info:#007aff;
+  --status-success:#34c759;
+  --status-warning:#ffcc00;
+  --status-error:#ff3b30;
+  --status-purple:#af52de;
+  --status-indigo:#5856d6;
+  --shadow-small:0 1px 2px rgba(0,0,0,.03);
+  --shadow-medium:0 8px 24px rgba(0,0,0,.04);
+  --shadow-large:0 20px 60px rgba(0,0,0,.12);
+  --material-topbar:rgba(250,250,252,.76);
+  --material-modal:rgba(255,255,255,.96);
+  --material-overlay:rgba(0,0,0,.22);
+  --sbn-bg:var(--bg-canvas);
+  --sbn-bg-soft:#eeeef2;
+  --sbn-surface:rgba(255,255,255,.86);
+  --sbn-surface-strong:rgba(255,255,255,.94);
+  --sbn-border:var(--border-default);
+  --sbn-border-hot:var(--accent-primary-border);
+  --sbn-border-ok:rgba(52,199,89,.24);
+  --sbn-text:var(--text-primary);
+  --sbn-sub:var(--text-secondary);
+  --sbn-muted:var(--text-tertiary);
+  --sbn-orange:var(--accent-primary);
+  --sbn-orange-2:var(--accent-primary-pressed);
+  --sbn-green:var(--status-success);
+  --sbn-cyan:#32ade6;
+  --sbn-blue:var(--status-info);
+  --sbn-purple:var(--status-purple);
+  --sbn-red:var(--status-error);
+  --sbn-shadow:var(--shadow-large);
+  --sbn-shadow-soft:var(--shadow-medium);
+  --bg:var(--bg-canvas);
+  --rail:var(--bg-sidebar);
+  --panel:var(--bg-surface);
+  --panel2:var(--bg-surface-secondary);
+  --line:var(--border-default);
+  --text:var(--text-primary);
+  --soft:var(--text-secondary);
+  --muted:var(--text-tertiary);
+  --amber:var(--accent-primary);
+  --green:var(--status-success);
+  --blue:var(--status-info);
+  --violet:var(--status-purple);
+  --red:var(--status-error);
+}
+html[data-theme] body,
+html[data-theme] .app,
+html[data-theme] .rail,
+html[data-theme] .workspace,
+html[data-theme] .topbar,
+html[data-theme] .panel,
+html[data-theme] .engineCard,
+html[data-theme] .controlDeck,
+html[data-theme] .card,
+html[data-theme] .systemTile,
+html[data-theme] .feature,
+html[data-theme] .intelligencePanel,
+html[data-theme] .sidePanel,
+html[data-theme] .manager,
+html[data-theme] .focusLine,
+html[data-theme] .mini,
+html[data-theme] .modeFact,
+html[data-theme] .modeBtn,
+html[data-theme] .btn,
+html[data-theme] .pill,
+html[data-theme] .startupAction,
+html[data-theme] .langButton,
+html[data-theme] .chromeBtn,
+html[data-theme] .badge,
+html[data-theme] .policyBtn,
+html[data-theme] .infoPanel,
+html[data-theme] .languagePanel,
+html[data-theme] .energyPanel,
+html[data-theme] .logEventStable{
+  transition:
+    background-color var(--theme-normal) var(--theme-ease),
+    border-color var(--theme-normal) var(--theme-ease),
+    color var(--theme-fast) var(--theme-ease),
+    box-shadow var(--theme-normal) var(--theme-ease)!important;
+}
+html[data-theme] body{
+  background:var(--bg-canvas)!important;
+  color:var(--text-primary)!important;
+}
+html[data-theme] body:before{
+  background:
+    radial-gradient(circle at 12% 8%,var(--accent-primary-soft),transparent 26%),
+    radial-gradient(circle at 82% 6%,color-mix(in srgb,var(--status-indigo) 14%, transparent),transparent 31%),
+    radial-gradient(circle at 62% 92%,color-mix(in srgb,var(--status-info) 10%, transparent),transparent 34%)!important;
+  opacity:.62!important;
+  filter:blur(26px)!important;
+}
+html[data-theme] body:after{
+  opacity:.18!important;
+  background:
+    linear-gradient(color-mix(in srgb,var(--text-primary) 4%, transparent) 1px,transparent 1px),
+    linear-gradient(90deg,color-mix(in srgb,var(--text-primary) 3%, transparent) 1px,transparent 1px)!important;
+}
+html[data-theme] .app{
+  background:var(--bg-canvas)!important;
+  box-shadow:inset 0 0 0 1px var(--border-subtle)!important;
+}
+html[data-theme] .rail{
+  background:var(--bg-sidebar)!important;
+  box-shadow:inset -1px 0 0 var(--border-subtle)!important;
+}
+html[data-theme] .rail:before,
+html[data-theme] .rail:after{
+  opacity:.16!important;
+}
+html[data-theme] .workspace:before{
+  background:linear-gradient(180deg,color-mix(in srgb,var(--bg-canvas) 82%, transparent),transparent)!important;
+}
+html[data-theme] .topbar{
+  background:transparent!important;
+  color:var(--text-primary)!important;
+}
+html[data-theme] .windowControls{
+  background:var(--material-topbar)!important;
+  border-color:var(--border-default)!important;
+  box-shadow:var(--shadow-medium)!important;
+  backdrop-filter:blur(18px) saturate(140%)!important;
+}
+html[data-theme] .chromeBtn{
+  color:var(--text-secondary)!important;
+}
+html[data-theme] .chromeBtn:hover{
+  background:var(--bg-surface-hover)!important;
+  border-color:var(--border-strong)!important;
+  color:var(--text-primary)!important;
+}
+html[data-theme] .brandCopy b,
+html[data-theme] .titleBlock b{
+  background:none!important;
+  color:var(--text-primary)!important;
+  -webkit-text-fill-color:currentColor!important;
+}
+html[data-theme] .brandCopy span,
+html[data-theme] .titleBlock span,
+html[data-theme] .subline,
+html[data-theme] .detail,
+html[data-theme] .feature p,
+html[data-theme] .intelCopy p,
+html[data-theme] .modeDeckHero p,
+html[data-theme] .systemTile p,
+html[data-theme] .activityInline,
+html[data-theme] .activityDetails{
+  color:var(--text-secondary)!important;
+}
+html[data-theme] .feature small,
+html[data-theme] .mini small,
+html[data-theme] .focusLine small,
+html[data-theme] .systemTile small,
+html[data-theme] .modeFact small,
+html[data-theme] .panelTitle span{
+  color:var(--text-tertiary)!important;
+}
+html[data-theme] .panel,
+html[data-theme] .engineCard,
+html[data-theme] .controlDeck,
+html[data-theme] .card,
+html[data-theme] .systemTile,
+html[data-theme] .feature,
+html[data-theme] .intelligencePanel,
+html[data-theme] .sidePanel,
+html[data-theme] .manager,
+html[data-theme] .focusLine,
+html[data-theme] .mini,
+html[data-theme] .modeFact,
+html[data-theme] .enginePulse,
+html[data-theme] .selectedMode,
+html[data-theme] .table,
+html[data-theme] .thead,
+html[data-theme] .row,
+html[data-theme] .badgeGroup,
+html[data-theme] .decisionSummary,
+html[data-theme] .policyButtons{
+  background:var(--sbn-surface)!important;
+  border-color:var(--border-default)!important;
+  box-shadow:var(--shadow-medium),inset 0 1px 0 color-mix(in srgb,var(--text-primary) 5%, transparent)!important;
+  color:var(--text-primary)!important;
+  backdrop-filter:none!important;
+}
+html[data-theme] .command{
+  background:
+    radial-gradient(circle at 0 0,var(--accent-primary-soft),transparent 32%),
+    radial-gradient(circle at 94% 12%,color-mix(in srgb,var(--status-info) 9%, transparent),transparent 34%),
+    var(--sbn-surface-strong)!important;
+}
+html[data-theme] .card:after,
+html[data-theme] .feature:after,
+html[data-theme] .focusLine:after,
+html[data-theme] .manager:before,
+html[data-theme] .sidePanel:before{
+  opacity:.34!important;
+}
+html[data-theme] .panel:hover,
+html[data-theme] .engineCard:hover,
+html[data-theme] .controlDeck:hover,
+html[data-theme] .systemTile:hover,
+html[data-theme] .intelligencePanel:hover,
+html[data-theme] .feature:hover,
+html[data-theme] .focusLine:hover{
+  background:var(--bg-surface-raised)!important;
+  border-color:var(--border-strong)!important;
+  box-shadow:var(--shadow-medium)!important;
+}
+html[data-theme] .nav{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-secondary)!important;
+  box-shadow:var(--shadow-small)!important;
+}
+html[data-theme] .nav:hover{
+  background:var(--bg-surface-hover)!important;
+  color:var(--text-primary)!important;
+  border-color:color-mix(in srgb,var(--status-info) 34%, var(--border-default))!important;
+  box-shadow:var(--shadow-medium)!important;
+}
+html[data-theme] .nav.active{
+  background:var(--accent-primary-soft)!important;
+  border-color:var(--accent-primary-border)!important;
+  color:var(--accent-primary)!important;
+  box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent-primary) 8%, transparent),var(--shadow-small)!important;
+}
+html[data-theme] .pill,
+html[data-theme] .startupAction,
+html[data-theme] .langButton{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+  box-shadow:var(--shadow-small)!important;
+  backdrop-filter:blur(12px) saturate(130%)!important;
+}
+html[data-theme] .startupAction:hover,
+html[data-theme] .langButton:hover,
+html[data-theme] .pill:hover{
+  background:var(--bg-surface-hover)!important;
+  border-color:var(--border-strong)!important;
+  box-shadow:var(--shadow-medium)!important;
+}
+html[data-theme] .pill.good,
+html[data-theme] .state-active #motor,
+html[data-theme] .state-active .state,
+html[data-theme] .statusBar .semanticStatus .statusGlyph.ok{
+  background:color-mix(in srgb,var(--status-success) 12%, transparent)!important;
+  border-color:color-mix(in srgb,var(--status-success) 28%, transparent)!important;
+  color:var(--status-success)!important;
+}
+html[data-theme] .statusBar .semanticStatus .statusGlyph.warn,
+html[data-theme] .state-paused #motor,
+html[data-theme] .state-paused .state{
+  background:color-mix(in srgb,var(--status-warning) 12%, transparent)!important;
+  border-color:color-mix(in srgb,var(--status-warning) 28%, transparent)!important;
+  color:var(--status-warning)!important;
+}
+html[data-theme] .statusBar .semanticStatus .statusGlyph.action,
+html[data-theme] .statusBar .semanticStatus .statusGlyph.neutral{
+  background:color-mix(in srgb,var(--status-info) 9%, transparent)!important;
+  border-color:color-mix(in srgb,var(--status-info) 18%, transparent)!important;
+  color:var(--status-info)!important;
+}
+html[data-theme] .btn{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+  box-shadow:var(--shadow-small)!important;
+}
+html[data-theme] .btn:hover{
+  background:var(--bg-surface-hover)!important;
+  border-color:var(--border-strong)!important;
+  box-shadow:var(--shadow-medium)!important;
+}
+html[data-theme] .btn.primary,
+html[data-theme] .modeBtn.active,
+html[data-theme] .policyBtn.active,
+html[data-theme] .learningToggle.on{
+  background:linear-gradient(180deg,var(--accent-primary-hover),var(--accent-primary))!important;
+  border-color:var(--accent-primary-border)!important;
+  color:#14100a!important;
+  box-shadow:0 12px 30px color-mix(in srgb,var(--accent-primary) 18%, transparent)!important;
+}
+html[data-theme] .modeBtn,
+html[data-theme] .policyBtn,
+html[data-theme] .badge,
+html[data-theme] .chip,
+html[data-theme] .locale{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-secondary)!important;
+}
+html[data-theme] .modeBtn b,
+html[data-theme] .feature b,
+html[data-theme] .card b,
+html[data-theme] .systemTile b,
+html[data-theme] .focusLine b,
+html[data-theme] .modeFact b,
+html[data-theme] .mini b,
+html[data-theme] .intelStats strong{
+  color:var(--text-primary)!important;
+}
+html[data-theme] .goodtxt{color:var(--status-success)!important}
+html[data-theme] .amber{color:var(--accent-primary)!important}
+html[data-theme] .ring:before{
+  background:var(--bg-surface-raised)!important;
+  border-color:var(--border-default)!important;
+}
+html[data-theme] .bar{
+  background:color-mix(in srgb,var(--text-primary) 7%, transparent)!important;
+  border-color:var(--border-default)!important;
+}
+html[data-theme] .infoOverlay,
+html[data-theme] .languageOverlay,
+html[data-theme] .energyOverlay,
+html[data-theme] .gameScopedOverlay{
+  background:var(--material-overlay)!important;
+  backdrop-filter:blur(16px) saturate(130%)!important;
+}
+html[data-theme] .infoPanel,
+html[data-theme] .languagePanel,
+html[data-theme] .energyPanel,
+html[data-theme] .gamePresetPanel,
+html[data-theme] .gameModePanel{
+  background:var(--material-modal)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+  box-shadow:var(--shadow-large)!important;
+}
+html[data-theme] .infoPanel p,
+html[data-theme] .languagePanel p,
+html[data-theme] .energyPanel p,
+html[data-theme] .infoList,
+html[data-theme] .locale span{
+  color:var(--text-secondary)!important;
+}
+.appearanceSettings{
+  margin-top:16px;
+  padding-top:16px;
+  border-top:1px solid var(--border-subtle);
+  display:grid;
+  gap:12px;
+}
+.appearanceCopy small{
+  display:block;
+  color:var(--text-tertiary);
+  font-size:10px;
+  font-weight:950;
+  letter-spacing:.04em;
+  text-transform:uppercase;
+}
+.appearanceCopy b{
+  display:block;
+  margin-top:4px;
+  color:var(--text-primary);
+  font-size:15px;
+}
+.appearanceCopy span{
+  display:block;
+  margin-top:4px;
+  color:var(--text-secondary);
+  font-size:12px;
+  line-height:1.35;
+}
+.themeSegment{
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:6px;
+  padding:5px;
+  border-radius:999px;
+  background:color-mix(in srgb,var(--text-primary) 7%, transparent);
+  border:1px solid var(--border-subtle);
+}
+.themeOption{
+  height:34px;
+  border:1px solid transparent;
+  border-radius:999px;
+  background:transparent;
+  color:var(--text-secondary);
+  font-size:11px;
+  font-weight:950;
+  cursor:pointer;
+}
+.themeOption:hover,
+.themeOption:focus-visible{
+  color:var(--text-primary);
+  background:color-mix(in srgb,var(--text-primary) 7%, transparent);
+  outline:0;
+}
+.themeOption.active{
+  color:var(--text-primary);
+  background:var(--bg-surface-raised);
+  border-color:var(--border-default);
+  box-shadow:var(--shadow-small);
+}
+/* v0.9.1 theme specificity bridge: color-only overrides for older polished surfaces. */
+html[data-theme] body.view-dashboard .command.panel,
+html[data-theme] body.view-dashboard .primaryTopGrid>#control.engineCard,
+html[data-theme] body.view-dashboard .activityRail>.activityPanel,
+html[data-theme] body.view-dashboard .primaryRegion>#modeDeck.controlDeck,
+html[data-theme] body.view-dashboard .primaryRegion>.systemPanel.panel,
+html[data-theme] body.view-dashboard .manager.panel,
+html[data-theme] body.view-dashboard .commandHero{
+  background:
+    radial-gradient(circle at 0 0,var(--accent-primary-soft),transparent 34%),
+    var(--sbn-surface-strong)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+  box-shadow:var(--shadow-medium),inset 0 1px 0 color-mix(in srgb,var(--text-primary) 5%, transparent)!important;
+}
+html[data-theme] body.view-dashboard .feature,
+html[data-theme] body.view-dashboard .intelligencePanel,
+html[data-theme] body.view-dashboard .card,
+html[data-theme] body.view-dashboard .systemTile,
+html[data-theme] body.view-dashboard .selectedMode,
+html[data-theme] body.view-dashboard .modeFact,
+html[data-theme] body.view-dashboard .mini,
+html[data-theme] body.view-dashboard .focusLine,
+html[data-theme] body.view-dashboard #control .engineProcessBlock,
+html[data-theme] body.view-dashboard #control .engineSummary,
+html[data-theme] body.view-dashboard #control .engineSummary>span,
+html[data-theme] body.view-dashboard #control .engineRhythm,
+html[data-theme] body.view-dashboard #control .enginePulse,
+html[data-theme] body.view-dashboard #control .engineLiveStrip span,
+html[data-theme] body.view-dashboard #control .engineActionMetric,
+html[data-theme] body.view-dashboard #control .enginePulseDetails,
+html[data-theme] body.view-dashboard .sessionFeatureStrip,
+html[data-theme] body.view-dashboard .sessionFeature,
+html[data-theme] body.view-dashboard .modeBtn,
+html[data-theme] body.view-dashboard .chip,
+html[data-theme] body.view-dashboard .learningToggle,
+html[data-theme] body.view-dashboard .modeDeckStatus b,
+html[data-theme] body.view-dashboard .modeDeckStatus span,
+html[data-theme] body.view-dashboard .deckStatus span{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+  box-shadow:var(--shadow-small),inset 0 1px 0 color-mix(in srgb,var(--text-primary) 5%, transparent)!important;
+}
+html[data-theme] body.view-dashboard .feature:hover,
+html[data-theme] body.view-dashboard .card:hover,
+html[data-theme] body.view-dashboard .systemTile:hover,
+html[data-theme] body.view-dashboard .focusLine:hover,
+html[data-theme] body.view-dashboard #control .enginePulse:hover{
+  background:var(--bg-surface-hover)!important;
+  border-color:var(--border-strong)!important;
+}
+html[data-theme] body.view-dashboard .headline,
+html[data-theme] body.view-dashboard .commandHero h1,
+html[data-theme] body.view-dashboard .commandHero h2,
+html[data-theme] body.view-dashboard .engineHead h2,
+html[data-theme] body.view-dashboard .panelTitle h3,
+html[data-theme] body.view-dashboard .feature b,
+html[data-theme] body.view-dashboard .intelligencePanel b,
+html[data-theme] body.view-dashboard .card b,
+html[data-theme] body.view-dashboard .systemTile b,
+html[data-theme] body.view-dashboard .focusLine b,
+html[data-theme] body.view-dashboard #control .engineSessionMain,
+html[data-theme] body.view-dashboard #control .engineSummary b,
+html[data-theme] body.view-dashboard #control .engineLiveStrip b,
+html[data-theme] body.view-dashboard #control .engineActionsSummaryValue,
+html[data-theme] body.view-dashboard #control .engineActionMetric strong,
+html[data-theme] body.view-dashboard #control .engineCycleLine,
+html[data-theme] body.view-dashboard #engineIntentSummary,
+html[data-theme] body.view-dashboard #engineFreeRamSummary,
+html[data-theme] body.view-dashboard #engineProcessSummary,
+html[data-theme] body.view-dashboard #engineAccessSummary,
+html[data-theme] body.view-dashboard #control .enginePulseTop b{
+  background:none!important;
+  color:var(--text-primary)!important;
+  -webkit-text-fill-color:currentColor!important;
+}
+html[data-theme] body.view-dashboard .modeBtn.active,
+html[data-theme] body.view-dashboard .learningToggle.on{
+  background:linear-gradient(180deg,var(--accent-primary-hover),var(--accent-primary))!important;
+  border-color:var(--accent-primary-border)!important;
+  color:#14100a!important;
+  box-shadow:0 12px 30px color-mix(in srgb,var(--accent-primary) 16%, transparent)!important;
+}
+html[data-theme] body.view-dashboard .modeBtn.active b,
+html[data-theme] body.view-dashboard .modeBtn.active span,
+html[data-theme] body.view-dashboard .modeBtn.active strong,
+html[data-theme] body.view-dashboard .learningToggle.on{
+  color:#14100a!important;
+}
+html[data-theme] body.view-dashboard .subline,
+html[data-theme] body.view-dashboard .feature p,
+html[data-theme] body.view-dashboard .intelligencePanel p,
+html[data-theme] body.view-dashboard .systemTile p,
+html[data-theme] body.view-dashboard .activityInline,
+html[data-theme] body.view-dashboard .activityDetails,
+html[data-theme] body.view-dashboard #control .detail,
+html[data-theme] body.view-dashboard #control .enginePulseTop em,
+html[data-theme] body.view-dashboard #control .engineLiveStrip small,
+html[data-theme] body.view-dashboard #control .engineActionMetric i,
+html[data-theme] body.view-dashboard #control .enginePulseDetails,
+html[data-theme] body.view-dashboard #control .enginePulseDetailRow{
+  color:var(--text-secondary)!important;
+}
+html[data-theme] body.view-dashboard .modeBtn span,
+html[data-theme] body.view-dashboard .modeBtn strong{
+  color:var(--text-secondary)!important;
+}
+html[data-theme] body.view-dashboard .feature small,
+html[data-theme] body.view-dashboard .card small,
+html[data-theme] body.view-dashboard .systemTile small,
+html[data-theme] body.view-dashboard .focusLine small,
+html[data-theme] body.view-dashboard .modeFact small,
+html[data-theme] body.view-dashboard #control .engineSectionLabel,
+html[data-theme] body.view-dashboard #control .engineSummary small,
+html[data-theme] body.view-dashboard #control .enginePulseTop small{
+  color:var(--text-tertiary)!important;
+}
+html[data-theme] .timeline.logRegisterStableRoot,
+html[data-theme] .activityPanel .timeline.logRegisterStableRoot{
+  background:var(--sbn-surface)!important;
+  border-color:var(--border-default)!important;
+  box-shadow:inset 0 1px 0 color-mix(in srgb,var(--text-primary) 5%, transparent)!important;
+}
+html[data-theme] .logRegisterStableScroll{
+  scrollbar-color:color-mix(in srgb,var(--text-primary) 20%, transparent) transparent!important;
+}
+html[data-theme] .logRegisterStableScroll::-webkit-scrollbar-thumb,
+html[data-theme] .workspace::-webkit-scrollbar-thumb,
+html[data-theme] .table::-webkit-scrollbar-thumb,
+html[data-theme] .timeline::-webkit-scrollbar-thumb{
+  background:color-mix(in srgb,var(--text-primary) 18%, transparent)!important;
+  border-color:transparent!important;
+}
+html[data-theme] .logRegisterStableScroll::-webkit-scrollbar-thumb:hover,
+html[data-theme] .workspace::-webkit-scrollbar-thumb:hover,
+html[data-theme] .table::-webkit-scrollbar-thumb:hover,
+html[data-theme] .timeline::-webkit-scrollbar-thumb:hover{
+  background:color-mix(in srgb,var(--text-primary) 28%, transparent)!important;
+}
+html[data-theme] .logEventStable{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+}
+html[data-theme] .logEventStable.latest{
+  background:color-mix(in srgb,var(--accent-primary) 9%, var(--bg-surface-secondary))!important;
+  border-color:var(--accent-primary-border)!important;
+}
+html[data-theme] .logEventStable:hover{
+  background:var(--bg-surface-hover)!important;
+  border-color:var(--border-strong)!important;
+}
+html[data-theme] .logEventStableTitle{color:var(--text-primary)!important}
+html[data-theme] .logEventStableSummary{color:var(--text-secondary)!important}
+html[data-theme] .logEventStableTime{
+  background:var(--accent-primary-soft)!important;
+  border-color:var(--accent-primary-border)!important;
+  color:var(--accent-primary-text)!important;
+}
+html[data-theme] .logEventStableBadge{
+  background:color-mix(in srgb,var(--status-info) 10%, transparent)!important;
+  border-color:color-mix(in srgb,var(--status-info) 18%, transparent)!important;
+  color:var(--status-info)!important;
+}
+html[data-theme] .logEventStableRepeat{
+  background:var(--accent-primary-soft)!important;
+  border-color:var(--accent-primary-border)!important;
+  color:var(--accent-primary-text)!important;
+}
+html[data-theme] .systemRecHero,
+html[data-theme] .systemRecCard,
+html[data-theme] .gamePresetOption,
+html[data-theme] .gamePresetSideCard,
+html[data-theme] .gamePresetEmpty,
+html[data-theme] .gameOptionItem,
+html[data-theme] .gamesNote,
+html[data-theme] .sessionFeatureStrip,
+html[data-theme] .sessionFeature,
+html[data-theme] .sessionModalFeature{
+  background:var(--bg-surface-secondary)!important;
+  border-color:var(--border-default)!important;
+  color:var(--text-primary)!important;
+  box-shadow:var(--shadow-small)!important;
+}
+html[data-theme="light"] .gameCard,
+html[data-theme="light"] .gameBody,
+html[data-theme="light"] .gamePoster{
+  color:#fff!important;
+}
+html[data-theme="light"] .gameBody{
+  background:linear-gradient(180deg,rgba(24,29,38,.94),rgba(12,16,24,.98))!important;
+}
+html[data-theme="light"] .gamePresetHero,
+html[data-theme="light"] .gameModePrompt{
+  background:linear-gradient(135deg,rgba(255,149,0,.10),rgba(255,255,255,.94))!important;
+}
+html[data-theme="light"] .ring{
+  box-shadow:0 10px 28px rgba(0,0,0,.05)!important;
+}
+html[data-theme="light"] .btn.primary,
+html[data-theme="light"] .policyBtn.active,
+html[data-theme="light"] .learningToggle.on{
+  color:#1d1608!important;
+}
+html[data-theme="light"] body.view-dashboard #control .engineSummary>span,
+html[data-theme="light"] body.view-dashboard #control .engineLiveStrip span,
+html[data-theme="light"] body.view-dashboard #control .enginePulse,
+html[data-theme="light"] body.view-dashboard #engineIntentSummary,
+html[data-theme="light"] body.view-dashboard #engineFreeRamSummary,
+html[data-theme="light"] body.view-dashboard #engineProcessSummary,
+html[data-theme="light"] body.view-dashboard #engineAccessSummary{
+  opacity:1!important;
+  filter:none!important;
+  text-shadow:none!important;
+}
+html[data-theme="light"] body.view-dashboard #engineIntentSummary,
+html[data-theme="light"] body.view-dashboard #engineFreeRamSummary,
+html[data-theme="light"] body.view-dashboard #engineProcessSummary,
+html[data-theme="light"] body.view-dashboard #engineAccessSummary{
+  color:var(--text-primary)!important;
+  -webkit-text-fill-color:var(--text-primary)!important;
+}
+html[data-theme="light"] .version{
+  background:rgba(0,0,0,.035)!important;
+  border-color:var(--border-subtle)!important;
+  color:var(--text-tertiary)!important;
+}
+html[data-theme="dark"] .version{
+  background:rgba(255,255,255,.035)!important;
+  border-color:var(--border-subtle)!important;
+  color:var(--text-tertiary)!important;
+}
+@media(prefers-reduced-motion:reduce){
+  html[data-theme] body,
+  html[data-theme] .app,
+  html[data-theme] .panel,
+  html[data-theme] .engineCard,
+  html[data-theme] .controlDeck,
+  html[data-theme] .card,
+  html[data-theme] .systemTile,
+  html[data-theme] .feature,
+  html[data-theme] .intelligencePanel,
+  html[data-theme] .sidePanel,
+  html[data-theme] .manager,
+  html[data-theme] .btn,
+  html[data-theme] .pill,
+  html[data-theme] .startupAction,
+  html[data-theme] .langButton,
+  html[data-theme] .logEventStable{
+    transition:none!important;
+  }
+}
 </style>
 </head>
 <body>
@@ -6392,6 +7151,18 @@ body.state-processing .ring:after{
       <button class="locale" data-lang="es-ES"><b>Espa&ntilde;ol</b><span>Texto claro para uso diario.</span></button>
       <button class="locale" data-lang="fr-FR"><b>Fran&ccedil;ais</b><span>Interface concise et lisible.</span></button>
       <button class="locale" data-lang="de-DE"><b>Deutsch</b><span>Klare Oberfl&auml;che ohne Ballast.</span></button>
+    </div>
+    <div class="appearanceSettings" id="appearanceSettings">
+      <div class="appearanceCopy">
+        <small data-i18n="appearanceTitle">Apar&ecirc;ncia</small>
+        <b data-i18n="appearanceHeading">Tema do Smart Nap</b>
+        <span id="themeHint" data-i18n="themeSystemHint">Acompanha automaticamente a apar&ecirc;ncia configurada no Windows.</span>
+      </div>
+      <div class="themeSegment" role="radiogroup" aria-label="Tema do Smart Nap">
+        <button type="button" class="themeOption" data-theme-option="system" role="radio" aria-checked="false" onclick="setThemeMode('system')" data-i18n="themeSystem">Sistema</button>
+        <button type="button" class="themeOption" data-theme-option="light" role="radio" aria-checked="false" onclick="setThemeMode('light')" data-i18n="themeLight">Claro</button>
+        <button type="button" class="themeOption" data-theme-option="dark" role="radio" aria-checked="false" onclick="setThemeMode('dark')" data-i18n="themeDark">Escuro</button>
+      </div>
     </div>
   </div>
 </div>
@@ -6927,8 +7698,13 @@ Object.assign(LANGS["pt-BR"],{modeAutoPill:"Uso diário",modeGamingPill:"Desempe
 Object.assign(LANGS["en-US"],{modeAutoPill:"Daily use",modeGamingPill:"Performance",modeCompetitivePill:"Response",modeStreamerPill:"Stability",modeWorkPill:"Responsive",modeFocusPill:"Light background"});
 Object.assign(LANGS["pt-BR"],{udpConfidenceHigh:"Confiança alta",udpConfidenceMedium:"Confiança média",udpConfidenceLow:"Confiança baixa",qosActive:"ativo",qosNeedsAdmin:"precisa admin",qosNoPath:"sem caminho",qosUnavailable:"indisponível",qosTip:"QoS/DSCP por aplicativo para priorizar pacotes UDP quando o Windows e a rede respeitam a marcação.",udpConfidenceTip:"Confiança da sessão Zero Ping baseada em jogo ativo, UDP, helper, tela cheia e histórico.",gpuPressureK:"GPU/VRAM",gpuPressureUnavailable:"Sem leitura",gpuHelperBadge:"GPU helper",gpuHelperTip:"App em segundo plano com uso de GPU; o motor reduz contenção sem mexer no driver.",vramPressureTip:"Pressão de VRAM detectada; o motor reduz disputa local em volta do jogo.",cpuBoundK:"CPU-Bound Assist",cpuBoundTip:"Jogo preso em CPU; o motor reduz disputa de fundo para liberar mais tempo ao jogo.",ready:"Nenhuma ação necessária"});
 Object.assign(LANGS["en-US"],{udpConfidenceHigh:"High confidence",udpConfidenceMedium:"Medium confidence",udpConfidenceLow:"Low confidence",qosActive:"active",qosNeedsAdmin:"needs admin",qosNoPath:"no path",qosUnavailable:"unavailable",qosTip:"Per-app QoS/DSCP for UDP packets when Windows and the network honor the mark.",udpConfidenceTip:"Zero Ping session confidence based on active game, UDP, helper, fullscreen and history.",gpuPressureK:"GPU/VRAM",gpuPressureUnavailable:"No read",gpuHelperBadge:"GPU helper",gpuHelperTip:"Background GPU app; the engine reduces contention without touching the driver.",vramPressureTip:"VRAM pressure detected; the engine reduces local contention around the game.",cpuBoundK:"CPU-Bound Assist",cpuBoundTip:"CPU-bound game; the engine reduces background contention to free more time for the game.",ready:"Ready"});
+Object.assign(LANGS["pt-BR"],{appearanceTitle:"Apar\u00eancia",appearanceHeading:"Tema do Smart Nap",themeSystem:"Sistema",themeLight:"Claro",themeDark:"Escuro",themeSystemHint:"Acompanha automaticamente a apar\u00eancia configurada no Windows.",themeLightHint:"Superf\u00edcies claras, canvas cinza-prata e contraste suave.",themeDarkHint:"Fundo profundo, superf\u00edcies neutras e acentos controlados."});
+Object.assign(LANGS["en-US"],{appearanceTitle:"Appearance",appearanceHeading:"Smart Nap theme",themeSystem:"System",themeLight:"Light",themeDark:"Dark",themeSystemHint:"Automatically follows the appearance configured in Windows.",themeLightHint:"Light surfaces, silver-gray canvas and soft contrast.",themeDarkHint:"Deep background, neutral surfaces and controlled accents."});
+["es-ES","fr-FR","de-DE","ru-RU"].forEach(code=>Object.assign(LANGS[code],{appearanceTitle:LANGS["en-US"].appearanceTitle,appearanceHeading:LANGS["en-US"].appearanceHeading,themeSystem:LANGS["en-US"].themeSystem,themeLight:LANGS["en-US"].themeLight,themeDark:LANGS["en-US"].themeDark,themeSystemHint:LANGS["en-US"].themeSystemHint,themeLightHint:LANGS["en-US"].themeLightHint,themeDarkHint:LANGS["en-US"].themeDarkHint}));
 const LANGUAGE_ORDER = ["pt-BR","en-US","ru-RU","es-ES","fr-FR","de-DE"];
 let currentLanguage = "pt-BR";
+const THEME_STORAGE_KEY = "smartNap.themeMode";
+let currentThemeMode = normalizeThemeMode(document.documentElement.dataset.themePreference || "system");
 let lastState = null;
 let languagePromptClosed = false;
 let activeView = "dashboard";
@@ -6941,6 +7717,59 @@ let gameLibraryFilter = "all";
 let gameLibraryView = "grid";
 let gameLibraryRenderSignature = "";
 let gameContinueDismissedId = "";
+function normalizeThemeMode(value){
+  const mode=String(value||"system").trim().toLowerCase();
+  return mode==="light"||mode==="dark"||mode==="system"?mode:"system";
+}
+function systemThemeMode(){
+  try{ return window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark"; }
+  catch(_){ return "dark"; }
+}
+function resolvedThemeMode(mode){
+  const normalized=normalizeThemeMode(mode);
+  return normalized==="system"?systemThemeMode():normalized;
+}
+function themeHintKey(mode){
+  const normalized=normalizeThemeMode(mode);
+  if(normalized==="light") return "themeLightHint";
+  if(normalized==="dark") return "themeDarkHint";
+  return "themeSystemHint";
+}
+function updateThemeControls(){
+  const resolved=resolvedThemeMode(currentThemeMode);
+  document.documentElement.dataset.themePreference=currentThemeMode;
+  document.documentElement.dataset.theme=resolved;
+  document.documentElement.style.colorScheme=resolved;
+  document.querySelectorAll(".themeOption").forEach(btn=>{
+    const active=normalizeThemeMode(btn.dataset.themeOption)===currentThemeMode;
+    btn.classList.toggle("active",active);
+    btn.setAttribute("aria-checked",active?"true":"false");
+  });
+  const hint=$("themeHint");
+  if(hint) hint.textContent=t(themeHintKey(currentThemeMode));
+}
+function applyThemeMode(mode,persistLocal){
+  currentThemeMode=normalizeThemeMode(mode);
+  if(persistLocal){
+    try{ localStorage.setItem(THEME_STORAGE_KEY,currentThemeMode); }catch(_){}
+  }
+  updateThemeControls();
+}
+function syncThemeFromState(s){
+  const incoming=normalizeThemeMode(s&&s.ThemeMode);
+  if(incoming!==currentThemeMode) applyThemeMode(incoming,true);
+  else updateThemeControls();
+}
+function setThemeMode(mode){
+  applyThemeMode(mode,true);
+  send("setThemeMode",{themeMode:currentThemeMode});
+}
+try{
+  const query=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)");
+  const onThemeSystemChange=()=>{ if(currentThemeMode==="system") updateThemeControls(); };
+  if(query&&query.addEventListener) query.addEventListener("change",onThemeSystemChange);
+  else if(query&&query.addListener) query.addListener(onThemeSystemChange);
+}catch(_){}
 Object.assign(LANGS["pt-BR"],{
   startupOn:"Inicialização automática",
   startupOff:"Inicialização desligada",
@@ -7348,6 +8177,7 @@ function applyI18n(){
     txt("languageButton", t("languageName"));
     txt("ringLabel", t("apps"));
     document.querySelectorAll(".locale").forEach(btn=>btn.classList.toggle("active",btn.dataset.lang===currentLanguage));
+    updateThemeControls();
   }catch(e){ console.error("Smart Nap i18n failed", e); }
   if(lastState){ try{ paintState(lastState); }catch(e){ console.error("Smart Nap paint failed", e); } }
 }
@@ -8299,6 +9129,7 @@ function smartNapUpdate(input){
     if(state && state.Language){ currentLanguage = LANGS[state.Language] ? state.Language : bestLanguage(state.Language); }
     else if(!lastState){ currentLanguage = bestLanguage(navigator.language); }
   }catch(e){ currentLanguage="pt-BR"; }
+  try{ syncThemeFromState(state); }catch(e){ console.error("Smart Nap theme sync failed", e); }
   lastState = state || {};
   try{ updateVisualState(lastState); }catch(e){ console.error("Smart Nap visual state failed", e); }
   try{ updateMotionPolicy(lastState); }catch(e){ console.error("Smart Nap motion policy failed", e); }
