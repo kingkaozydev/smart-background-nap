@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.9.5 - 2026-08-10
+
+- Fixed the Modo do motor / Engine Mode panel so mode cards, selected-mode details, context, manual-rule and permission blocks now resolve through the semantic Light/Dark theme tokens instead of legacy dark gradients.
+- Rebound Auto, Jogos, Competitivo, Live, Trabalho and Foco accents to the shared status/action token family, preserving color meaning without leaking old navy/gamer surfaces into Light Mode.
+- Hardened the mode panel typography and badge colors so labels, values, selected states and status chips remain readable in both themes.
+- Added a guard marker for the mode-deck theme alignment hotfix while preserving all existing layout geometry, responsiveness, WebView2 IPC and engine behavior.
+- No engine behavior, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets, game detection, Windows optimizations or service contracts were changed by this release.
+
+## 0.9.4 - 2026-08-10
+
+- Added the permanent Smart Nap color contract with primitive palette tokens, semantic Light/Dark tokens and component-level tokens for controls, cards, labels, badges, status surfaces, shadows and focus rings.
+- Added theme guards for token parity, hardcoded-color drift and contrast-critical component pairs so future visual changes are checked before reaching the launcher.
+- Generated the first theme audit report documenting legacy color debt separately from the guarded token zone.
+- Rebound existing launcher aliases to the new contract without changing the .NET 9, WebView2, HTML/CSS/JavaScript architecture or engine/service behavior.
+- No engine behavior, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets, game detection, Windows optimizations or service contracts were changed by this release.
+
+## 0.9.3 - 2026-08-10
+
+- Added the first embedded Smart Nap Design System foundation for the current WebView2 HTML/CSS/JavaScript launcher, without introducing React, Vite, external style loading or a launcher rewrite.
+- Introduced semantic aliases for color, surface, spacing, radius, typography, status, focus and motion tokens so future UI work can reuse consistent `sn-*` primitives instead of inventing values per feature.
+- Added base primitives for `sn-button`, `sn-icon-button`, `sn-surface`, `sn-badge`, `sn-status`, `sn-popover`, `sn-sheet`, `sn-modal`, `sn-toast` and `sn-segmented` while keeping existing IDs/classes and WebView2 IPC contracts intact.
+- Mapped existing safe controls to the new button semantics so hover, pressed, disabled, focus and primary/secondary action behavior is more consistent across the Dashboard.
+- Added tabular-number treatment for key metrics, timers and live-manager values so telemetry reads more stable without changing layout geometry.
+- No engine behavior, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets, game detection, Windows optimizations or service contracts were changed by this release.
+
+## 0.9.2 - 2026-08-10
+
+- Rethemed the Live Manager on top of the approved 0.9.1 dashboard: rows, metrics, decision cards, badges and policy controls now use the semantic Light/Dark token system instead of legacy navy surfaces.
+- Fixed Light Mode contrast in the Live Manager so process names, manual-rule cards, metadata and control labels no longer look washed out or disabled.
+- Removed the old always-green `Proteger` control treatment and moved the selected segmented-control indicator to the interaction-blue action token, keeping green reserved for real active/healthy states.
+- Normalized Live Manager typography to the launcher UI font stack and preserved all existing row geometry, expansion, app policy commands and engine contracts.
+- No engine behavior, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets, game detection, Windows optimizations or service contracts were changed by this release.
+
 ## 0.9.1 - 2026-08-10
 
 - Added a real Smart Nap appearance system with `Sistema`, `Claro` and `Escuro` modes, persisted through the existing UI settings file and synchronized with the launcher state.

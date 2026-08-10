@@ -22,6 +22,8 @@ const logoDataUrl = existsSync(logoPath) ? "data:image/png;base64," + readFileSy
 const scenarios = [
   { name: "dashboard-1280x720", width: 1280, height: 720, dpr: 1, view: "dashboard" },
   { name: "dashboard-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard" },
+  { name: "dashboard-light-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", statePatch: { ThemeMode: "light" } },
+  { name: "dashboard-dark-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", statePatch: { ThemeMode: "dark" } },
   { name: "dashboard-1366x768-dpi125", width: 1366, height: 768, dpr: 1.25, view: "dashboard" },
   { name: "dashboard-timeline-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", scrollTop: 2700 },
   { name: "dashboard-1600x900", width: 1600, height: 900, dpr: 1, view: "dashboard" },
@@ -143,11 +145,11 @@ const scenarios = [
 
 const mockState = {
   Language: "pt-BR",
-  AppVersion: "0.9.1",
+  AppVersion: "0.9.5",
   ThemeMode: "system",
   Creator: "KaozyKing",
   Logo: logoDataUrl,
-  Title: "Controle em tempo real",
+  Title: "Estado do motor",
   Detail: "Motor ativo com jogo detectado, Zero Ping pronto e ShaderBoost monitorando cache grafico.",
   RunState: "MOTOR ACTIVE",
   AutoMode: true,
@@ -500,6 +502,86 @@ window.validateResponsivePage = function(){
   const canvasToken = rootStyle.getPropertyValue("--bg-canvas").trim();
   const accentToken = rootStyle.getPropertyValue("--accent-primary").trim();
   if (!canvasToken || !accentToken) errors.push("theme color tokens missing");
+  const normalizeCssColor = value => {
+    const ctx = normalizeCssColor.ctx || (normalizeCssColor.ctx = document.createElement("canvas").getContext("2d"));
+    ctx.fillStyle = "#000000";
+    ctx.fillStyle = value || "#000000";
+    return ctx.fillStyle;
+  };
+  const parseColor = value => {
+    const normalized = normalizeCssColor(value || "");
+    let m = normalized.match(/^#([0-9a-f]{6})$/i);
+    if (m) {
+      const hex = m[1];
+      return {
+        r: parseInt(hex.slice(0, 2), 16),
+        g: parseInt(hex.slice(2, 4), 16),
+        b: parseInt(hex.slice(4, 6), 16),
+        a: 1
+      };
+    }
+    m = normalized.match(/^rgba?\\(([^)]+)\\)$/i);
+    if (!m) return null;
+    const parts = m[1].split(",").map(part => Number(part.trim()));
+    if (parts.length < 3 || parts.some((part, index) => index < 3 && !Number.isFinite(part))) return null;
+    return { r: parts[0], g: parts[1], b: parts[2], a: Number.isFinite(parts[3]) ? parts[3] : 1 };
+  };
+  const blend = (fg, bg) => {
+    const a = Math.max(0, Math.min(1, fg.a));
+    return {
+      r: Math.round(fg.r * a + bg.r * (1 - a)),
+      g: Math.round(fg.g * a + bg.g * (1 - a)),
+      b: Math.round(fg.b * a + bg.b * (1 - a)),
+      a: 1
+    };
+  };
+  const rootBg = parseColor(rootStyle.getPropertyValue("--bg-canvas")) || { r: 255, g: 255, b: 255, a: 1 };
+  const resolvedBackground = el => {
+    let bg = rootBg;
+    const chain = [];
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) chain.push(node);
+    chain.reverse().forEach(node => {
+      const parsed = parseColor(getComputedStyle(node).backgroundColor);
+      if (parsed && parsed.a > 0) bg = parsed.a >= 1 ? parsed : blend(parsed, bg);
+    });
+    return bg;
+  };
+  const channel = value => {
+    const s = value / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const luminance = color => 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+  const contrast = (fg, bg) => {
+    const l1 = luminance(fg);
+    const l2 = luminance(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const assertContrast = (selector, label, min = 4.5) => {
+    const el = document.querySelector(selector);
+    if (!el || !visible(el)) return;
+    const fg = parseColor(getComputedStyle(el).color);
+    if (!fg) {
+      errors.push("contrast could not parse foreground for " + label);
+      return;
+    }
+    const ratio = contrast(fg, resolvedBackground(el));
+    if (ratio < min) errors.push(label + " contrast " + ratio.toFixed(2) + ":1 below " + min + ":1");
+  };
+  if (expectedTheme === "light" || expectedTheme === "dark") {
+    assertContrast(".btn.primary", "primary button");
+    assertContrast("#control .actions #motorBtn", "engine pause button");
+    assertContrast("#control .actions #restoreBtn", "engine restore button");
+    assertContrast(".learningToggle.on", "active feature disable action");
+    assertContrast(".activityInsightButton", "activity analysis button");
+    assertContrast(".betaCorner", "beta badge", 3);
+    assertContrast("#control .ring b", "engine donut value");
+    assertContrast("#control .ring small", "engine donut label");
+    assertContrast("#control .metricGrid .mini b", "engine cycle value");
+    assertContrast("#control .metricGrid .mini small", "engine cycle label");
+    assertContrast(".panelTitle h3", "panel title");
+    assertContrast(".logEventStableTitle", "log title");
+    assertContrast("#themeQuickButton", "topbar appearance button", 3);
+  }
   const motionToken = rootStyle.getPropertyValue("--motion-standard").trim();
   if (!motionToken) errors.push("motion tokens missing");
   const bodyAmbient = getComputedStyle(document.body, "::before").animationName;
@@ -1090,6 +1172,7 @@ window.validateResponsivePage = function(){
     returnByValue: true
   });
   const value = evaluation.result?.value || {};
+  await sleep(520);
   const screenshot = await client.send("Page.captureScreenshot", { format: "png", fromSurface: true });
   writeFileSync(path.join(outputRoot, scenario.name + ".png"), Buffer.from(screenshot.data, "base64"));
   return { name: scenario.name, ok: !value.errors || value.errors.length === 0, errors: value.errors || [], offenders: value.offenders || [] };

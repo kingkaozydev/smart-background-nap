@@ -52,7 +52,7 @@ function Assert-DashboardContains {
     }
 }
 
-Assert-Contains 'private const string AppVersion = "0.9.1"' "Launcher version was not bumped to 0.9.1."
+Assert-Contains 'private const string AppVersion = "0.9.5"' "Launcher version was not bumped to 0.9.5."
 Assert-Contains "NormalizeUiThemeMode" "Theme mode normalization is missing."
 Assert-Contains "LoadUiThemeMode" "Theme mode persistence loader is missing."
 Assert-Contains "SaveUiThemeMode" "Theme mode persistence saver is missing."
