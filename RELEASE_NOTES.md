@@ -1,42 +1,52 @@
-Smart Nap 0.9.1 Premium Color System Update
+# Smart Nap 0.12.0
 
-Highlights:
-- Adds a real appearance system with `Sistema`, `Claro` and `Escuro`.
-- Keeps the current Smart Nap composition intact: no dashboard redesign, no Log Register layout change, no game-library flow change and no engine behavior change.
-- Introduces semantic design tokens for canvas, sidebar, surfaces, raised surfaces, hover states, text hierarchy, borders, accent, status colors, shadows and modal materials.
-- Refines Dark Mode with a deeper neutral base, quieter borders, controlled orange accent and less gamer-blue surface noise.
-- Adds a separately designed Light Mode with a silver-gray canvas, white elevated surfaces, subtle borders and soft desktop-style shadows.
-- Applies the Smart Nap orange identity through `#FF9500` / `#FF9F0A` style tokens instead of scattering orange across every component.
-- Adds first-paint theme bootstrapping so the selected/system appearance is applied before the dashboard CSS loads.
-- Adds an Appearance selector inside the existing settings/language modal using the current segmented-control language.
-- Persists the theme preference through the existing `ui-settings.json` path and exposes it through the launcher state as `ThemeMode`.
-- Keeps `Sistema` tied to the Windows color scheme through `prefers-color-scheme`, updating the resolved theme without restarting when the shell supports it.
+Esta atualização consolida a nova interface React do Smart Nap e aproxima o launcher de uma experiência desktop nativa, com materiais reais do Windows, controles mais fluidos e fallback seguro para computadores sem suporte visual moderno.
 
-Visual scope:
-- Canvas, sidebar, topbar controls, core panels, cards, buttons, modal overlays, Games library surfaces, Session Summary, Optimization Center, scrollbars and Log Register surfaces now resolve through theme tokens.
-- Light Mode keeps game cover cards image-led instead of turning the library into a plain white web page.
-- Log Register was rethemed only by colors, borders, text, badges and scrollbars. Its normal-flow layout, container queries, no-overlap model and row heights were not changed.
-- Theme transitions target `background-color`, `border-color`, `color` and `box-shadow`; no global `transition: all` was added.
-- Reduced-motion users keep theme changes without extra movement.
+## Principais novidades
 
-Safety model:
-- No CPU/RAM/I/O/EcoQoS behavior changed.
-- No Zero Ping, ShaderBoost, CPU-Bound Assist, Live Guard, Game VRAM Priority, presets, game detection, power plan, Registry, Windows optimization, service or IPC contract changed.
-- No new Windows tweak was added.
-- No Log Register geometry, virtualizer, scroll behavior, event model or row layout changed.
-- No installer or updater behavior changed beyond the versioned build artifact.
+- Substitui a interface HTML legada por um frontend oficial em React, TypeScript e Vite, incorporado ao executável .NET 9.
+- Adiciona Mica e Acrylic nativos via DWM no Windows 11, Acrylic compatível no Windows 10 e fallback sólido automático quando composição, transparência ou materiais não estão disponíveis.
+- Mantém a legibilidade em Light e Dark com superfícies neutras, transparência restrita ao shell e materiais sólidos nos blocos de conteúdo.
+- Adiciona a escolha persistente `Sistema`, `Mica`, `Acrílico` ou `Sólido` na aparência do launcher.
+- Reconstrói o menu da bandeja como um flyout WPF compacto, com Acrylic, cantos nativos, teclado, acessibilidade e fechamento correto ao clicar fora ou pressionar Esc.
+- Corrige definitivamente a camada invisível que bloqueava opções como `English` e `Claro` na topbar.
+- Refaz o arraste da janela para iniciar somente após movimento real, sem transformar clique simples no topo em restauração da janela.
 
-Validation performed:
-- Launcher regression guard passed.
-- Launcher responsive guard passed.
-- Engine regression guard passed.
-- Launcher responsive visual guard passed in 41 scenarios, including explicit Light and Dark dashboard screenshots.
-- `git diff --check` passed with only existing Windows LF/CRLF normalization warnings.
-- Build validation passed with `build\build-net9.ps1 -NoRootCopy`.
-- Final build completed with `build\build-net9.ps1`.
+## Interface e organização
 
-Executable:
-- `SmartBackgroundNap.exe`
-- Version: `0.9.1`
-- SHA256: `6B2E478EE92A2D7E553E0EA5860850AB4D446AE6A71232A60F3538AA2B5341D7`
-- Authenticode: `NotSigned` in this free/local build. The signing hooks from 0.9.0 remain prepared for a future certificate-backed production build.
+- Reorganiza Dashboard, atividade, modos, gerenciador, biblioteca, presets, sistema e configurações para aproveitar melhor a área útil e reduzir scroll desnecessário.
+- Remove retângulos, brilhos e fundos herdados que apareciam atrás de cards, botões e regiões da topbar.
+- Melhora contraste, tipografia, estados selecionados, motion, sidebar, controles segmentados e botões nos dois temas.
+- Corrige textos com mojibake, símbolos quebrados e termos técnicos que não deveriam aparecer para o consumidor.
+- Simplifica a aba Sistema para apresentar saúde, recomendações e condições do Windows em linguagem de produto.
+- Refina o preset guiado para separar conteúdo rolável e ações sem criar uma placa quadrada atrás de `Aplicar preset`.
+
+## Inicialização e compatibilidade
+
+- Corrige o botão `Iniciar com o Windows` para usar o registro do usuário sem depender de elevação.
+- Corrige a verificação pós-instalação para reconhecer essa inicialização moderna, em vez de exigir a antiga tarefa do tray.
+- Mantém serviço, Session Agent, tray e tarefa automática apontando para a cópia gerenciada em `%LOCALAPPDATA%\Programs\SmartBackgroundNap`.
+- Preserva fallback seguro para Windows sem Mica, Alto Contraste, sessão remota ou falha na composição DWM.
+
+## Validação executada
+
+- 41 verificações estáticas do tray, materiais, fechamento externo, comandos e fallback: OK.
+- Contrato frontend/backend: 292 campos e 46 ações: OK.
+- TypeScript, UTF-8, contraste, empacotamento e seletor da topbar: OK.
+- 26 cenários visuais em Light e Dark: OK.
+- Flyout nativo: Acrylic DWM, canto arredondado, captura 336 x 581 e fechamento por perda de foco: OK.
+- Matriz nativa com 12 cenários de Mica, Acrylic e Sólido para Windows 10/11 e materiais indisponíveis: OK.
+- Build .NET 9 Release sem avisos: OK.
+- Instalação local, serviço, Session Agent, tray e telemetria: OK.
+
+## Artefato
+
+- Arquivo: `SmartBackgroundNap.exe`
+- Versão: `0.12.0`
+- Tamanho: `8.104.350 bytes`
+- SHA-256: `DB65624EC1B7B7899300042EADDEC16B2876FEAC1676F8ABE5E48C26BCC5DF3A`
+- Assinatura: `NotSigned`
+
+## Escopo
+
+Esta atualização moderniza launcher, instalação e experiência visual. Não altera as políticas centrais de CPU, RAM, I/O, EcoQoS, Zero Ping, ShaderBoost, presets, detecção de jogos ou IPC do motor.

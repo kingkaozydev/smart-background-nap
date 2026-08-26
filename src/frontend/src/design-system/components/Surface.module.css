@@ -1,0 +1,26 @@
+﻿.surface {
+  min-width: 0;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-small);
+}
+
+.secondary {
+  background: var(--color-surface-secondary);
+}
+
+.raised {
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-medium);
+}
+
+.flat {
+  border-color: var(--border-subtle);
+  box-shadow: none;
+}
+
+.padded {
+  padding: var(--surface-padding);
+}

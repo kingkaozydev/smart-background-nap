@@ -1,0 +1,244 @@
+.page {
+  container-type: inline-size;
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(360px, .75fr) max-content;
+  gap: var(--space-5);
+  align-items: end;
+}
+
+.heading {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.heading > span {
+  color: var(--text-meta);
+  font-size: var(--font-caption);
+  font-weight: 850;
+  line-height: var(--line-caption);
+  text-transform: uppercase;
+}
+
+.heading h2,
+.cardTitle h3 {
+  margin: 0;
+  color: var(--text-primary);
+  letter-spacing: 0;
+}
+
+.heading h2 {
+  font-size: var(--font-display-medium);
+  font-weight: 950;
+  line-height: var(--line-tight);
+}
+
+.heading p,
+.cardTitle p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-weight: 700;
+  line-height: var(--line-body);
+}
+
+.heading p {
+  max-width: 760px;
+  font-size: var(--font-body);
+}
+
+.summaryGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.twoColumn {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.sectionCard {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cardTitle {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.cardTitleCompact {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-body-small);
+}
+
+.cardTitleCompact svg {
+  color: var(--info);
+}
+
+.cardTitle svg {
+  color: var(--info);
+}
+
+.cardTitle h3 {
+  font-size: var(--font-title-medium);
+  font-weight: 900;
+  line-height: var(--line-title);
+}
+
+.cardTitle p {
+  margin-top: 4px;
+  font-size: var(--font-body-small);
+}
+
+.actionList {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.settingRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.settingRow > div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.settingRow strong,
+.settingRow span {
+  display: block;
+  min-width: 0;
+}
+
+.numberField {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--font-body-small);
+  font-weight: 750;
+}
+
+.numberControl {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.numberControl input {
+  width: 88px;
+  min-height: 38px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-secondary);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 850;
+}
+
+.numberControl input:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.numberControl input:disabled {
+  background: var(--color-surface-tertiary);
+  color: var(--text-disabled);
+}
+
+.numberControl em {
+  color: var(--text-tertiary);
+  font-size: var(--font-caption);
+  font-style: normal;
+  font-weight: 750;
+}
+
+.settingRow strong {
+  color: var(--text-primary);
+  font-size: var(--font-body-small);
+  font-weight: 850;
+  line-height: var(--line-caption);
+}
+
+.settingRow span {
+  color: var(--text-secondary);
+  font-size: var(--font-caption);
+  font-weight: 700;
+  line-height: var(--line-caption);
+}
+
+.notice {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+
+.notice strong,
+.notice span {
+  display: block;
+}
+
+.notice strong {
+  color: var(--text-primary);
+  font-size: var(--font-title-small);
+  font-weight: 900;
+  line-height: var(--line-title);
+}
+
+.notice span {
+  margin-top: 3px;
+  color: var(--text-secondary);
+  font-size: var(--font-body-small);
+  font-weight: 700;
+  line-height: var(--line-body);
+}
+
+@container (max-width: 980px) {
+  .hero,
+  .twoColumn {
+    grid-template-columns: 1fr;
+  }
+}
+
+@container (max-width: 620px) {
+  .summaryGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .hero {
+    gap: var(--space-4);
+  }
+}

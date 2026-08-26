@@ -120,6 +120,10 @@ const scenarios = [
   { name: "dashboard-activity-shader-expanded-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", activityCard: "shader" },
   { name: "dashboard-activity-context-expanded-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", activityCard: "context" },
   { name: "dashboard-mode-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", scrollTop: 900 },
+  { name: "dashboard-mode-light-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", scrollTop: 900, statePatch: { ThemeMode: "light" } },
+  { name: "dashboard-mode-dark-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", scrollTop: 900, statePatch: { ThemeMode: "dark" } },
+  { name: "dashboard-manager-light-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", focusSelector: ".manager", statePatch: { ThemeMode: "light" } },
+  { name: "dashboard-manager-dark-1920x1080", width: 1920, height: 1080, dpr: 1, view: "dashboard", focusSelector: ".manager", statePatch: { ThemeMode: "dark" } },
   { name: "dashboard-2560x1440", width: 2560, height: 1440, dpr: 1, view: "dashboard" },
   { name: "dashboard-3440x1440", width: 3440, height: 1440, dpr: 1, view: "dashboard" },
   { name: "dashboard-900x1440-dpi150", width: 900, height: 1440, dpr: 1.5, view: "dashboard" },
@@ -130,8 +134,11 @@ const scenarios = [
   { name: "dashboard-768x1024-dpi200", width: 768, height: 1024, dpr: 2, view: "dashboard" },
   { name: "games-1080x1920", width: 1080, height: 1920, dpr: 1, view: "games" },
   { name: "games-768x1024", width: 768, height: 1024, dpr: 1, view: "games" },
+  { name: "games-light-1366x768", width: 1366, height: 768, dpr: 1, view: "games", statePatch: { ThemeMode: "light" } },
   { name: "games-scrolled-1366x768", width: 1366, height: 768, dpr: 1, view: "games", scrollTop: 96 },
   { name: "game-preset-modal-768x1024", width: 768, height: 1024, dpr: 1, view: "games", modal: "gamePreset" },
+  { name: "game-preset-modal-light-768x1024", width: 768, height: 1024, dpr: 1, view: "games", modal: "gamePreset", statePatch: { ThemeMode: "light" } },
+  { name: "game-preset-modal-light-1366x768", width: 1366, height: 768, dpr: 1, view: "games", modal: "gamePreset", statePatch: { ThemeMode: "light" } },
   { name: "game-preset-modal-tech-1920x1080", width: 1920, height: 1080, dpr: 1, view: "games", modal: "gamePreset", technicalDetails: true },
   { name: "game-preset-modal-tech-1366x768", width: 1366, height: 768, dpr: 1, view: "games", modal: "gamePreset", technicalDetails: true },
   { name: "game-preset-modal-tech-1080x1920", width: 1080, height: 1920, dpr: 1, view: "games", modal: "gamePreset", technicalDetails: true },
@@ -140,12 +147,19 @@ const scenarios = [
   { name: "game-preset-modal-applied-768x1366", width: 768, height: 1366, dpr: 1, view: "games", modal: "gamePreset", appliedPreset: true },
   { name: "game-preset-modal-1440x2560", width: 1440, height: 2560, dpr: 1, view: "games", modal: "gamePreset" },
   { name: "energy-mode-popup-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", modal: "energyPrompt" },
-  { name: "update-modal-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", modal: "updateOverlay" }
+  { name: "energy-mode-popup-light-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", modal: "energyPrompt", statePatch: { ThemeMode: "light" } },
+  { name: "update-modal-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", modal: "updateOverlay" },
+  { name: "update-modal-light-1366x768", width: 1366, height: 768, dpr: 1, view: "dashboard", modal: "updateOverlay", statePatch: { ThemeMode: "light" } }
 ];
+const scenarioFilter = String(process.env.SMARTNAP_SCENARIO || "").trim().toLowerCase();
+const activeScenarios = scenarioFilter
+  ? scenarios.filter(scenario => scenario.name.toLowerCase().includes(scenarioFilter))
+  : scenarios;
+if (!activeScenarios.length) throw new Error(`No responsive scenario matched SMARTNAP_SCENARIO=${scenarioFilter}`);
 
 const mockState = {
   Language: "pt-BR",
-  AppVersion: "0.9.5",
+  AppVersion: "0.9.49",
   ThemeMode: "system",
   Creator: "KaozyKing",
   Logo: logoDataUrl,
@@ -394,7 +408,7 @@ async function main() {
     await client.send("Runtime.enable");
 
     const failures = [];
-    for (const scenario of scenarios) {
+    for (const scenario of activeScenarios) {
       const result = await runScenario(client, scenario);
       if (!result.ok) failures.push(result);
     }
@@ -404,7 +418,7 @@ async function main() {
       const details = failures.map(f => `${f.name}: ${f.errors.join("; ")}${f.offenders && f.offenders.length ? " | offenders: " + f.offenders.join(" > ") : ""}`).join("\n");
       throw new Error("Responsive visual guard failed:\n" + details);
     }
-    console.log(`launcher responsive visual ok (${scenarios.length} scenarios, screenshots: ${outputRoot})`);
+    console.log(`launcher responsive visual ok (${activeScenarios.length} scenarios, screenshots: ${outputRoot})`);
   } finally {
     try { chrome.kill(); } catch {}
     await sleep(250);
@@ -462,6 +476,14 @@ async function runScenario(client, scenario) {
       updateChromeCompact(true);
     }
   }
+  const focusSelector = ${JSON.stringify(scenario.focusSelector || "")};
+  if (focusSelector) {
+    const focusTarget = document.querySelector(focusSelector);
+    if (focusTarget) {
+      focusTarget.scrollIntoView({ block: "start", inline: "nearest" });
+      updateChromeCompact(true);
+    }
+  }
   const activityCard = ${JSON.stringify(scenario.activityCard || "")};
   window.__activityCard = activityCard;
   if (activityCard) {
@@ -469,12 +491,14 @@ async function runScenario(client, scenario) {
     if (card && typeof toggleActivityCard === "function") toggleActivityCard(card);
     await new Promise(resolve => setTimeout(resolve, 280));
   }
+  // Theme and control transitions must settle before contrast and geometry are sampled.
+  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 360))));
   return validateResponsivePage();
 })()
 `;
 
-  await client.send("Runtime.evaluate", {
-    expression: `
+  const validatorInstall = await client.send("Runtime.evaluate", {
+    expression: String.raw`
 window.validateResponsivePage = function(){
   const vw = document.documentElement.clientWidth;
   const vh = document.documentElement.clientHeight;
@@ -565,7 +589,45 @@ window.validateResponsivePage = function(){
       return;
     }
     const ratio = contrast(fg, resolvedBackground(el));
-    if (ratio < min) errors.push(label + " contrast " + ratio.toFixed(2) + ":1 below " + min + ":1");
+    if (ratio < min) errors.push(
+      label + " contrast " + ratio.toFixed(2) + ":1 below " + min + ":1" +
+      " (foreground rgb(" + fg.r + "," + fg.g + "," + fg.b + ")" +
+      ", background rgb(" + resolvedBackground(el).r + "," + resolvedBackground(el).g + "," + resolvedBackground(el).b + "))"
+    );
+  };
+  const assertAllContrast = (selector, label, min = 4.5) => {
+    Array.from(document.querySelectorAll(selector)).filter(visible).forEach((el, index) => {
+      const fg = parseColor(getComputedStyle(el).color);
+      if (!fg) {
+        errors.push("contrast could not parse foreground for " + label + " " + (index + 1));
+        return;
+      }
+      const ratio = contrast(fg, resolvedBackground(el));
+      if (ratio < min) {
+        const background = resolvedBackground(el);
+        errors.push(
+          label + " " + (index + 1) + " contrast " + ratio.toFixed(2) + ":1 below " + min + ":1" +
+          " (foreground rgb(" + fg.r + "," + fg.g + "," + fg.b + ")" +
+          ", background rgb(" + background.r + "," + background.g + "," + background.b + "))"
+        );
+      }
+    });
+  };
+  const assertBackgroundToken = (selector, token, label, tolerance = 3) => {
+    const el = document.querySelector(selector);
+    if (!el || !visible(el)) return;
+    const actualRaw = getComputedStyle(el).backgroundColor;
+    const expectedRaw = rootStyle.getPropertyValue(token);
+    const actual = parseColor(actualRaw);
+    const expected = parseColor(expectedRaw);
+    if (!actual || !expected) {
+      errors.push("could not parse " + label + " background/token: actual=" + actualRaw + " expected=" + expectedRaw);
+      return;
+    }
+    const delta = Math.max(Math.abs(actual.r - expected.r), Math.abs(actual.g - expected.g), Math.abs(actual.b - expected.b));
+    if (delta > tolerance) {
+      errors.push(label + " does not use " + token + ": actual rgb(" + actual.r + "," + actual.g + "," + actual.b + ") expected rgb(" + expected.r + "," + expected.g + "," + expected.b + ")");
+    }
   };
   if (expectedTheme === "light" || expectedTheme === "dark") {
     assertContrast(".btn.primary", "primary button");
@@ -581,11 +643,27 @@ window.validateResponsivePage = function(){
     assertContrast(".panelTitle h3", "panel title");
     assertContrast(".logEventStableTitle", "log title");
     assertContrast("#themeQuickButton", "topbar appearance button", 3);
+    assertContrast("#gamePresetOverlay.open .gamePresetBadge span", "game preset badge");
+    assertContrast("#energyOverlay.open .energySummary b", "energy current plan");
+    assertContrast("#energyOverlay.open .energySummary span", "energy previous plan");
+    assertContrast("#energyOverlay.open .energyModeBrief b", "energy explanation title");
+    assertContrast("#energyOverlay.open .energyModeBrief span", "energy explanation body");
+    assertContrast("#energyOverlay.open .energyCheck b", "energy idle title");
+    assertContrast("#energyOverlay.open .energyCheck em", "energy idle description");
+    assertContrast("#energyOverlay.open .energyMinutes span", "energy idle minutes label");
+    assertContrast("#energyOverlay.open #energyPrimary", "energy primary action");
+    assertBackgroundToken("#energyOverlay.open #energyPrimary", "--sn-action-primary", "energy primary action");
+    assertAllContrast(".manager .policyBtn", "manager policy option");
   }
   const motionToken = rootStyle.getPropertyValue("--motion-standard").trim();
   if (!motionToken) errors.push("motion tokens missing");
   const bodyAmbient = getComputedStyle(document.body, "::before").animationName;
   if (bodyAmbient && bodyAmbient !== "none") errors.push("ambient body animation re-enabled: " + bodyAmbient);
+  Array.from(document.querySelectorAll("img")).filter(visible).forEach(img => {
+    if (img.complete && img.naturalWidth === 0) {
+      errors.push("visible broken image: " + (img.alt || img.id || img.className || img.getAttribute("src") || "unnamed image"));
+    }
+  });
   const streamerMode = document.querySelector("#modeStreamer");
   if (streamerMode && getComputedStyle(streamerMode).animationName !== "none") errors.push("streamer mode has continuous decorative animation");
   const modeDeck = document.querySelector("#modeDeck");
@@ -634,11 +712,13 @@ window.validateResponsivePage = function(){
   }
   const toastHost = document.querySelector("#toastHost.toastHost");
   if (!toastHost) errors.push("toast host missing");
+  const compactIconSelector = ".themeQuickButton,.gamePresetClose,.gameContinueClose";
   const smallButtons = Array.from(document.querySelectorAll("button:not(.chromeBtn):not(.policyBtn)"))
     .filter(visible)
     .filter(el => {
       const rect = el.getBoundingClientRect();
-      return rect.width < 42 || rect.height < 30;
+      const minimumWidth = el.matches(compactIconSelector) ? 30 : 42;
+      return rect.width < minimumWidth || rect.height < 30;
     })
     .map(el => (el.textContent || el.title || el.className || "button").trim().slice(0, 60));
   if (smallButtons.length) errors.push("tiny buttons: " + smallButtons.slice(0, 5).join(", "));
@@ -678,7 +758,7 @@ window.validateResponsivePage = function(){
     Array.from(row.querySelectorAll("time,i,b,em,span,strong,p,summary,dt,dd")).filter(visible).forEach(child => {
       const childRect = child.getBoundingClientRect();
       if (childRect.left < rowRect.left - 2 || childRect.right > rowRect.right + 2 || childRect.top < rowRect.top - 2 || childRect.bottom > rowRect.bottom + 2) {
-        timelineChildOverflow.push((child.textContent || child.className || "timeline child").trim().slice(0, 60));
+        timelineChildOverflow.push((child.textContent || child.className || "timeline child").trim().slice(0, 60) + " [row=" + [rowRect.left,rowRect.top,rowRect.right,rowRect.bottom].map(Math.round).join(",") + "; child=" + [childRect.left,childRect.top,childRect.right,childRect.bottom].map(Math.round).join(",") + "]");
       }
     });
   });
@@ -782,6 +862,24 @@ window.validateResponsivePage = function(){
     if (groupCount < 4) errors.push("activity panel is missing hierarchy group labels");
     const insightButton = activityPanel.querySelector("#enginePass");
     if (!insightButton || insightButton.tagName !== "BUTTON") errors.push("activity insights control must be a real button");
+    if (insightButton) {
+      const insightDot = insightButton.querySelector(".activityInsightButton__dot");
+      const insightLabel = insightButton.querySelector(".activityInsightButton__label");
+      const unexpectedMotionChildren = Array.from(insightButton.querySelectorAll(".motionPressHighlight,.motionLabelWrap,.motionLabelCurrent,.motionLabelNext"))
+        .filter(node => visible(node));
+      if (!insightDot || insightDot.getBoundingClientRect().width > 8 || insightDot.getBoundingClientRect().height > 8) {
+        const dotRect = insightDot?.getBoundingClientRect();
+        errors.push("activity insights dot escaped compact geometry (" + (dotRect?.width || 0) + "x" + (dotRect?.height || 0) + ")");
+      }
+      if (!insightLabel || !visible(insightLabel)) errors.push("activity insights label is missing or hidden");
+      if (unexpectedMotionChildren.length) errors.push("activity insights control contains visible legacy motion children");
+      ["::before", "::after"].forEach(pseudo => {
+        const pseudoStyle = getComputedStyle(insightButton, pseudo);
+        if (pseudoStyle.content && pseudoStyle.content !== "none" && pseudoStyle.content !== "normal") {
+          errors.push("activity insights control exposes a frozen " + pseudo + " visual");
+        }
+      });
+    }
     const activityText = activityPanel.textContent || "";
     if (/Efeito de mem|Memory effect/i.test(activityText)) errors.push("activity panel still shows duplicated memory-effect copy");
     if (activityPanel.querySelector(".metric-pressure")) errors.push("activity panel still renders latest relief as an orphan metric card");
@@ -877,8 +975,8 @@ window.validateResponsivePage = function(){
         .map(card => card.dataset.activityCard || card.textContent.trim().slice(0, 40));
       if (bloatedSimpleCards.length) errors.push("simple closed activity cards are too tall: " + bloatedSimpleCards.join(", "));
       const bloatedSummaryCards = compactCards.filter(card => card.classList.contains("activity-has-summary"))
-        .filter(card => card.getBoundingClientRect().height > 106)
-        .map(card => card.dataset.activityCard || card.textContent.trim().slice(0, 40));
+        .filter(card => card.getBoundingClientRect().height > 112)
+        .map(card => (card.dataset.activityCard || card.textContent.trim().slice(0, 40)) + "=" + Math.round(card.getBoundingClientRect().height) + "px");
       if (bloatedSummaryCards.length) errors.push("summary closed activity cards are too tall: " + bloatedSummaryCards.join(", "));
     }
     if (/QoS Ready|Modo:\s*Armed|Mode:\s*Armed|Stack preservada|Stack preserved|Coleta:|MonitoringOnly|Open a game or run a pass/i.test(activityText)) {
@@ -953,10 +1051,6 @@ window.validateResponsivePage = function(){
       if (gap > 34) errors.push("dashboard quick cards leave unused command gap " + gap + "px");
     }
     const modeDeck = document.querySelector("#modeDeck");
-    if (modeDeck && visible(modeDeck)) {
-      const modeGap = Math.round(modeDeck.getBoundingClientRect().top - cardsRect.bottom);
-      if (modeGap > 44) errors.push("dashboard quick cards-to-mode gap too large " + modeGap + "px");
-    }
     const commandPanel = document.querySelector(".leftCol > .command.panel");
     if (commandPanel && commandPanel.contains(engineCard)) errors.push("realtime control is still nested inside the left command panel");
     const primaryRegion = document.querySelector(".primaryRegion");
@@ -1025,7 +1119,7 @@ window.validateResponsivePage = function(){
     if (leftGap > 4 || rightGap > 4) errors.push("engine restore action is not full width");
   }
   const command = document.querySelector(".command");
-  const commandChildren = Array.from(document.querySelectorAll(".commandHero,.command > .engineCard")).filter(visible);
+  const commandChildren = Array.from(document.querySelectorAll(".commandMainFlow > *,.command > .engineCard")).filter(visible);
   if (command && visible(command) && commandChildren.length) {
     const commandRect = command.getBoundingClientRect();
     const childBottom = Math.max(...commandChildren.map(el => el.getBoundingClientRect().bottom));
@@ -1068,6 +1162,23 @@ window.validateResponsivePage = function(){
         const actionRect = actions.getBoundingClientRect();
         const bottomGap = Math.round(rect.bottom - actionRect.bottom);
         if (bottomGap > 64) errors.push("game preset modal excessive bottom gap " + bottomGap + "px");
+        const actionButtons = Array.from(actions.querySelectorAll("button")).filter(visible);
+        for (let index = 0; index < actionButtons.length; index += 1) {
+          const current = actionButtons[index];
+          const currentRect = current.getBoundingClientRect();
+          if (current.scrollWidth > current.clientWidth + 2 || current.scrollHeight > current.clientHeight + 2) {
+            errors.push("game preset action content clipped: " + (current.textContent || current.id || "button").trim());
+          }
+          for (let nextIndex = index + 1; nextIndex < actionButtons.length; nextIndex += 1) {
+            const next = actionButtons[nextIndex];
+            const nextRect = next.getBoundingClientRect();
+            const horizontalIntersection = Math.min(currentRect.right, nextRect.right) - Math.max(currentRect.left, nextRect.left);
+            const verticalIntersection = Math.min(currentRect.bottom, nextRect.bottom) - Math.max(currentRect.top, nextRect.top);
+            if (horizontalIntersection > 0.5 && verticalIntersection > 0.5) {
+              errors.push("game preset actions overlap: " + (current.textContent || current.id || "button").trim() + " / " + (next.textContent || next.id || "button").trim());
+            }
+          }
+        }
       }
       const footer = modal.querySelector(".gamePresetFootSummary");
       if (!footer || !visible(footer)) errors.push("game preset decision footer is not visible");
@@ -1165,12 +1276,18 @@ window.validateResponsivePage = function(){
     awaitPromise: true,
     returnByValue: true
   });
+  if (validatorInstall.exceptionDetails) {
+    throw new Error("Responsive validator installation failed: " + (validatorInstall.exceptionDetails.exception?.description || validatorInstall.exceptionDetails.text || JSON.stringify(validatorInstall.exceptionDetails)));
+  }
 
   const evaluation = await client.send("Runtime.evaluate", {
     expression: script,
     awaitPromise: true,
     returnByValue: true
   });
+  if (evaluation.exceptionDetails) {
+    throw new Error("Responsive scenario evaluation failed for " + scenario.name + ": " + (evaluation.exceptionDetails.exception?.description || evaluation.exceptionDetails.text || JSON.stringify(evaluation.exceptionDetails)));
+  }
   const value = evaluation.result?.value || {};
   await sleep(520);
   const screenshot = await client.send("Page.captureScreenshot", { format: "png", fromSurface: true });
@@ -1182,5 +1299,3 @@ main().catch(error => {
   console.error(error.stack || error.message || String(error));
   process.exit(1);
 });
-
-

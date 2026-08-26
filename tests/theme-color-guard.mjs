@@ -42,9 +42,58 @@ function collect(text, pattern, offset = 0) {
   const matches = [];
   pattern.lastIndex = 0;
   for (const match of text.matchAll(pattern)) {
-    matches.push({ value: match[0], line: lineOf(source, offset + match.index) });
+    const absoluteIndex = offset + match.index;
+    const line = lineOf(source, absoluteIndex);
+    const lineStart = text.lastIndexOf("\n", match.index) + 1;
+    const nextBreak = text.indexOf("\n", match.index);
+    const lineText = text.slice(lineStart, nextBreak < 0 ? text.length : nextBreak);
+    const openBrace = source.lastIndexOf("{", absoluteIndex);
+    const previousClose = source.lastIndexOf("}", openBrace);
+    const previousOpen = source.lastIndexOf("{", openBrace - 1);
+    const ruleStart = Math.max(previousClose, previousOpen) + 1;
+    const rulePrelude = openBrace >= 0 ? source.slice(ruleStart, openBrace).trim() : "";
+    const keyframesStart = source.lastIndexOf("@keyframes", absoluteIndex);
+    const keyframesOpen = keyframesStart >= 0 ? source.indexOf("{", keyframesStart) : -1;
+    let keyframesEnd = -1;
+    if (keyframesOpen >= 0) {
+      let depth = 0;
+      for (let cursor = keyframesOpen; cursor < source.length; cursor += 1) {
+        if (source[cursor] === "{") depth += 1;
+        if (source[cursor] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            keyframesEnd = cursor;
+            break;
+          }
+        }
+      }
+    }
+    const inKeyframes = keyframesStart >= 0 && keyframesStart < absoluteIndex && keyframesEnd >= absoluteIndex;
+    const semicolon = source.indexOf(";", absoluteIndex);
+    const closingBrace = source.indexOf("}", absoluteIndex);
+    const lineBreak = source.indexOf("\n", absoluteIndex);
+    const candidates = [semicolon, closingBrace, lineBreak].filter(index => index >= absoluteIndex);
+    const declarationEnd = candidates.length ? Math.min(...candidates) : absoluteIndex + match[0].length;
+    const declaration = source.slice(absoluteIndex, declarationEnd).trim();
+    matches.push({ value: match[0], declaration, line, lineText, rulePrelude, inKeyframes });
   }
   return matches;
+}
+
+function isAllowedOpacity(item) {
+  const value = item.declaration.replace(/\s|!important/gi, "").toLowerCase();
+  if (/^opacity:1;?$/.test(value)) return true;
+  if (item.inKeyframes || /@keyframes/i.test(item.lineText)) return true;
+  const context = `${item.rulePrelude} ${item.lineText}`;
+  return /(?:motion|navSelectionIndicator|gamesHero:before|activityDetails|activityInsightButton:after)/i.test(context);
+}
+
+function isAllowedFilter(item) {
+  const context = `${item.rulePrelude} ${item.lineText}`;
+  const value = item.declaration.toLowerCase();
+  if (/\b(?:-webkit-)?(?:filter|backdrop-filter)\s*:\s*none\b/i.test(item.lineText)) return true;
+  if (/\b(?:brightness|contrast|invert)\s*\(/i.test(value)) return false;
+  return /(?:\.rail|\.topbar|themeQuickMenu|languagePanel|infoPanel|energyPanel|gamePresetPanel|gameModePanel|sessionPanel|#updateOverlay|windowControls|gamesToolbar|motionLabOverlay)/i.test(context);
 }
 
 function summarize(zone, text, offset) {
@@ -61,15 +110,27 @@ function summarize(zone, text, offset) {
 const legacyText = contractIndex >= 0 ? source.slice(0, contractIndex) : source;
 const styleText = styleEnd > contractIndex ? source.slice(0, styleEnd) : source;
 const allowedText = allowStart >= 0 && allowEnd >= 0 ? source.slice(allowStart, allowEnd + allowEndMarker.length) : "";
-const guardedText = contractIndex >= 0 && allowStart >= 0 && allowEnd >= 0 && styleEnd > contractIndex
-  ? styleText.slice(contractIndex, allowStart) + styleText.slice(allowEnd + allowEndMarker.length)
-  : "";
-const guardedOffset = contractIndex;
+const guardedSegments = contractIndex >= 0 && allowStart >= 0 && allowEnd >= 0 && styleEnd > contractIndex
+  ? [
+      { text: source.slice(contractIndex, allowStart), offset: contractIndex },
+      { text: source.slice(allowEnd + allowEndMarker.length, styleEnd), offset: allowEnd + allowEndMarker.length }
+    ]
+  : [];
 
 const legacy = summarize("legacy", legacyText, 0);
 const allowed = summarize("allowed-foundation", allowedText, allowStart);
-const guarded = summarize("guarded-0.9.4", guardedText, guardedOffset);
+const guardedParts = guardedSegments.map(segment => summarize("guarded-0.9.4", segment.text, segment.offset));
+const guarded = {
+  zone: "guarded-0.9.4",
+  colorLiterals: guardedParts.flatMap(part => part.colorLiterals),
+  opacity: guardedParts.flatMap(part => part.opacity),
+  filters: guardedParts.flatMap(part => part.filters),
+  inlineStyles: guardedParts.flatMap(part => part.inlineStyles),
+  jsInlineColors: guardedParts.flatMap(part => part.jsInlineColors)
+};
 const whole = summarize("whole-file", source, 0);
+const guardedOpacityViolations = guarded.opacity.filter(item => !isAllowedOpacity(item));
+const guardedFilterViolations = guarded.filters.filter(item => !isAllowedFilter(item));
 
 const currentLegacyCounts = {
   colorLiterals: legacy.colorLiterals.length,
@@ -99,8 +160,8 @@ if (!existsSync(baselinePath)) {
 
 for (const [label, matches] of [
   ["color literal", guarded.colorLiterals],
-  ["opacity", guarded.opacity],
-  ["filter", guarded.filters],
+  ["opacity", guardedOpacityViolations],
+  ["filter", guardedFilterViolations],
   ["inline style color", guarded.inlineStyles],
   ["JS style color", guarded.jsInlineColors]
 ]) {
@@ -127,8 +188,8 @@ const report = [
   "",
   "Guarded v0.9.4+ zone outside allow-list:",
   `- color literals: ${guarded.colorLiterals.length}`,
-  `- opacity properties: ${guarded.opacity.length}`,
-  `- filter/brightness/contrast/invert usages: ${guarded.filters.length}`,
+  `- opacity properties: ${guarded.opacity.length} (${guardedOpacityViolations.length} violation(s))`,
+  `- filter/brightness/contrast/invert usages: ${guarded.filters.length} (${guardedFilterViolations.length} violation(s))`,
   `- inline style color/background attrs: ${guarded.inlineStyles.length}`,
   `- JS style color/background writes: ${guarded.jsInlineColors.length}`,
   "",

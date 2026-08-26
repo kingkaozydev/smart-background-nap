@@ -8,7 +8,8 @@ param(
     [string]$SigningCertificateThumbprint,
     [string]$SigningCertificatePath,
     [string]$SigningCertificatePassword,
-    [string]$TimestampUrl
+    [string]$TimestampUrl,
+    [switch]$SkipFrontendBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,9 +104,87 @@ function Find-DotNet {
     return $null
 }
 
+function Find-Node {
+    $candidates = @()
+    if ($env:SMART_NAP_NODE) { $candidates += $env:SMART_NAP_NODE }
+    $candidates += (Join-Path $projectRoot "tools\node\node.exe")
+    $candidates += (Join-Path $env:USERPROFILE ".cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe")
+
+    $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+
+    foreach ($candidate in $candidates) {
+        if (-not $candidate) { continue }
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+
+    return $null
+}
+
+function Invoke-FrontendStep {
+    param(
+        [string]$NodePath,
+        [string]$ScriptPath,
+        [string[]]$Arguments = @()
+    )
+
+    & $NodePath $ScriptPath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Frontend step failed with exit code $LASTEXITCODE`: $ScriptPath"
+    }
+}
+
 $dotnet = Find-DotNet
 if (-not $dotnet) {
     throw "A .NET 9 SDK was not found. Install the SDK or run build\install-dotnet9-sdk.ps1 first."
+}
+
+$trayMenuGuard = Join-Path $projectRoot "tests\tray-menu-guard.ps1"
+if (-not (Test-Path -LiteralPath $trayMenuGuard)) {
+    throw "Tray menu guard was not found: $trayMenuGuard"
+}
+& $trayMenuGuard
+if ($LASTEXITCODE -ne 0) {
+    throw "Tray menu guard failed with exit code $LASTEXITCODE."
+}
+
+$frontendIndex = Join-Path $projectRoot "build\frontend\index.html"
+if (-not $SkipFrontendBuild) {
+    $node = Find-Node
+    if (-not $node) {
+        throw "Node.js was not found. Install dependencies and set SMART_NAP_NODE before publishing the modern frontend."
+    }
+
+    $typescript = Join-Path $projectRoot "node_modules\typescript\bin\tsc"
+    $vite = Join-Path $projectRoot "node_modules\vite\bin\vite.js"
+    foreach ($required in @($typescript, $vite)) {
+        if (-not (Test-Path -LiteralPath $required)) {
+            throw "Frontend dependency is missing: $required. Run npm install before publishing."
+        }
+    }
+
+    Push-Location $projectRoot
+    try {
+        & (Join-Path $projectRoot "tests\text-encoding-guard.ps1")
+        if ($LASTEXITCODE -ne 0) {
+            throw "Text encoding guard failed with exit code $LASTEXITCODE."
+        }
+        Invoke-FrontendStep -NodePath $node -ScriptPath (Join-Path $projectRoot "site\scripts\generate-frontend-contract.mjs") -Arguments @("--check")
+        Invoke-FrontendStep -NodePath $node -ScriptPath $typescript -Arguments @("--project", ".\src\frontend\tsconfig.json", "--noEmit")
+        Invoke-FrontendStep -NodePath $node -ScriptPath (Join-Path $projectRoot "tests\frontend-contract.mjs")
+        Invoke-FrontendStep -NodePath $node -ScriptPath (Join-Path $projectRoot "tests\frontend-theme-contrast.mjs")
+        Invoke-FrontendStep -NodePath $node -ScriptPath (Join-Path $projectRoot "tests\topbar-input-guard.mjs")
+        Invoke-FrontendStep -NodePath $node -ScriptPath $vite -Arguments @("build", "--config", ".\src\frontend\vite.config.ts")
+        Invoke-FrontendStep -NodePath $node -ScriptPath (Join-Path $projectRoot "tests\frontend-package-guard.mjs")
+        Invoke-FrontendStep -NodePath $node -ScriptPath (Join-Path $projectRoot "tests\frontend-visual-guard.mjs")
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path -LiteralPath $frontendIndex)) {
+    throw "Modern frontend artifact was not generated: $frontendIndex"
 }
 
 $publishDir = Join-Path $buildDataRoot "publish\net9-single"

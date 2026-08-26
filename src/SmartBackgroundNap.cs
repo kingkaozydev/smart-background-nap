@@ -31,10 +31,10 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 #endif
 
-internal static class SmartBackgroundNap
+internal static partial class SmartBackgroundNap
 {
     private const string AppName = "Smart Background Nap";
-    private const string AppVersion = "0.9.5";
+    private const string AppVersion = "0.12.0";
     private const string CreatorLine = "Criado por KaozyKing | GitHub: kingkaozydev";
     private const string AutoTaskName = "SmartBackgroundNap";
     private const string TrayTaskName = "SmartBackgroundNapTray";
@@ -65,6 +65,8 @@ internal static class SmartBackgroundNap
     private const string MutexName = "Local\\SmartBackgroundNap.SingleInstance";
     private const string ShowDashboardEventName = "Local\\SmartBackgroundNap.ShowDashboard";
     private const string ResourcePrefix = "SmartBackgroundNap.Resources.";
+    private const string FrontendResourcePrefix = "SmartBackgroundNap.UI/";
+    private const string FrontendBaseUrl = "https://app.smartnap.local/";
     private const string SmartNapGamePowerPlanGuid = "7a6f2f9d-88d3-4abf-8b5f-3f8f2f477501";
     private const string SmartNapLivePowerPlanGuid = "79b75b8e-1118-40a6-a9e6-72b72d760457";
     private const string BalancedPowerPlanGuid = "381b4222-f694-41f0-9685-ff5bb260df2e";
@@ -75,6 +77,7 @@ internal static class SmartBackgroundNap
     private const int EnergyIdleMaxMinutes = 240;
 
     private static readonly object powerPlanCacheLock = new object();
+    private static readonly Lazy<Dictionary<string, byte[]>> modernFrontendResources = new Lazy<Dictionary<string, byte[]>>(LoadModernFrontendResources, true);
     private static PowerPlanSnapshot cachedPowerPlan;
     private static DateTime cachedPowerPlanAtUtc = DateTime.MinValue;
     private static string appRoot;
@@ -573,6 +576,7 @@ internal static class SmartBackgroundNap
         learningSettingsPath = Path.Combine(appRoot, "smart-learning.settings.json");
         uiLanguage = LoadUiLanguage();
         uiThemeMode = LoadUiThemeMode();
+        uiWindowMaterialMode = LoadUiWindowMaterialMode();
         outputsPath = Path.Combine(appRoot, "outputs");
         logPath = Path.Combine(outputsPath, "background-nap-auto.log");
         scorePath = Path.Combine(outputsPath, "background-nap-score-latest.json");
@@ -1566,14 +1570,48 @@ internal static class SmartBackgroundNap
 
     private static void ApplyDarkWindowFrame(IntPtr hwnd)
     {
+        ApplyThemeWindowFrame(hwnd, uiThemeMode);
+    }
+
+    private const int DwmColorNone = unchecked((int)0xFFFFFFFE);
+
+    private static void ApplyThemeWindowFrame(IntPtr hwnd, string themeMode)
+    {
+        ApplyThemeWindowFrame(hwnd, themeMode, false);
+    }
+
+    private static void ApplyThemeWindowFrame(IntPtr hwnd, string themeMode, bool transient)
+    {
         if (hwnd == IntPtr.Zero) { return; }
-        int enabled = 1;
-        TryDwmSetWindowAttribute(hwnd, 20, enabled);
-        TryDwmSetWindowAttribute(hwnd, 19, enabled);
-        TryDwmSetWindowAttribute(hwnd, 35, ColorTranslator.ToWin32(Color.FromArgb(5, 9, 15)));
-        TryDwmSetWindowAttribute(hwnd, 36, ColorTranslator.ToWin32(Color.FromArgb(244, 247, 251)));
-        TryDwmSetWindowAttribute(hwnd, 34, ColorTranslator.ToWin32(Color.FromArgb(255, 166, 41)));
+        bool light = String.Equals(ResolveWindowThemeMode(themeMode), "light", StringComparison.OrdinalIgnoreCase);
+        int darkFrame = light ? 0 : 1;
+        TryDwmSetWindowAttribute(hwnd, 20, darkFrame);
+        TryDwmSetWindowAttribute(hwnd, 19, darkFrame);
+        TryDwmSetWindowAttribute(hwnd, 35, ColorTranslator.ToWin32(light ? Color.FromArgb(245, 245, 247) : Color.FromArgb(5, 5, 5)));
+        TryDwmSetWindowAttribute(hwnd, 36, ColorTranslator.ToWin32(light ? Color.FromArgb(29, 29, 31) : Color.FromArgb(245, 245, 247)));
+        TryDwmSetWindowAttribute(hwnd, 34, DwmColorNone);
+        WindowMaterialController.MaterialApplyResult materialResult = WindowMaterialController.Apply(hwnd, themeMode, transient ? "acrylic" : uiWindowMaterialMode, transient);
+        if (!transient) { RecordAppliedWindowMaterial(materialResult); }
         AllowWindowCapture(hwnd);
+    }
+
+    private static string ResolveWindowThemeMode(string themeMode)
+    {
+        string normalized = NormalizeUiThemeMode(themeMode);
+        if (String.Equals(normalized, "light", StringComparison.OrdinalIgnoreCase) || String.Equals(normalized, "dark", StringComparison.OrdinalIgnoreCase))
+        {
+            return normalized;
+        }
+
+        try
+        {
+            object value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", null);
+            if (value is int && (int)value == 1) { return "light"; }
+        }
+        catch
+        {
+        }
+        return "dark";
     }
 
     private static void AllowWindowCapture(IntPtr hwnd)
@@ -3124,7 +3162,7 @@ internal static class SmartBackgroundNap
 
     private static bool ArePrimaryScheduledTasksInstalled()
     {
-        return IsTaskInstalled(AutoTaskName) && IsTaskInstalled(TrayTaskName) && IsTaskInstalled(DashboardTaskName) && IsTaskInstalled(SessionAgentTaskName);
+        return IsTaskInstalled(AutoTaskName) && IsStartupInstalled() && IsTaskInstalled(DashboardTaskName) && IsTaskInstalled(SessionAgentTaskName);
     }
 
     private static bool TryDelegateInteractiveLaunchToElevatedTask()
@@ -7023,7 +7061,22 @@ internal static class SmartBackgroundNap
 
     private static RunResult InstallStartup(bool allowElevatedRepair)
     {
-        if (allowElevatedRepair && !IsCurrentProcessElevated() && !IsTaskInstalled(TrayTaskName))
+        if (IsTaskInstalled(TrayTaskName))
+        {
+            RemoveStartupRegistry();
+            return new RunResult(0, "Tray startup is already enabled through Task Scheduler.");
+        }
+
+        RunResult registryResult = EnableStartupRegistry();
+        if (registryResult.ExitCode == 0 && IsStartupRegistryInstalled())
+        {
+            AppendOperationalLog("action=install-startup status=OK source=current-user-registry");
+            return new RunResult(0, "Smart Nap will start with Windows for the current user.");
+        }
+
+        // Keep the scheduled-task path only as a compatibility fallback when the
+        // documented current-user Run key is unavailable on a managed machine.
+        if (allowElevatedRepair && !IsCurrentProcessElevated())
         {
             RunResult elevated = RunElevatedInstallComplete();
             if (IsTaskInstalled(TrayTaskName))
@@ -7041,12 +7094,8 @@ internal static class SmartBackgroundNap
             return result.ExitCode == 0 ? result : new RunResult(0, "Tray startup enabled through Task Scheduler.");
         }
 
-        RunResult fallback = EnableStartupRegistry();
-        if (fallback.ExitCode == 0)
-        {
-            return new RunResult(0, "Tray startup enabled for the current user. " + (result.ExitCode == 0 ? "Task Scheduler unavailable." : ShortTaskError(result.Output)));
-        }
-        return new RunResult(1, "Nao consegui configurar a inicializacao automatica neste usuario. Abra o Smart Nap como administrador e tente novamente.");
+        string detail = registryResult.ExitCode == 0 ? ShortTaskError(result.Output) : ShortTaskError(registryResult.Output);
+        return new RunResult(1, "Nao consegui configurar a inicializacao automatica neste usuario. " + detail);
     }
     private static RunResult UninstallStartup()
     {
@@ -8740,6 +8789,7 @@ internal static class SmartBackgroundNap
 #if NET9_0_OR_GREATER
         private readonly WpfDashboardHost dashboardHost;
 #else
+        private readonly ContextMenuStrip trayMenu;
         private ModernMainWindow mainWindow;
 #endif
         private readonly Form dispatchForm;
@@ -8776,12 +8826,32 @@ internal static class SmartBackgroundNap
             notifyIcon.Icon = LoadIcon();
             notifyIcon.Text = AppName + ": active";
             notifyIcon.Visible = true;
-            ContextMenuStrip trayMenu = BuildMenu();
-            trayMenu.Opening += delegate { UpdateTrayTelemetryText(true); };
+#if NET9_0_OR_GREATER
+            dashboardHost = new WpfDashboardHost(delegate
+            {
+                if (uiContext != null)
+                {
+                    uiContext.Post(delegate {  }, null);
+                }
+            });
+            notifyIcon.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                UpdateTrayTelemetryText(true);
+                if (e.Button == MouseButtons.Right) { ShowTrayFlyout(); }
+            };
+#else
+            trayMenu = BuildMenu();
             notifyIcon.ContextMenuStrip = trayMenu;
+            notifyIcon.MouseClick += delegate { UpdateTrayTelemetryText(true); };
+            notifyIcon.MouseDown += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right || trayMenu.Visible) { return; }
+                PopulateTrayMenu(trayMenu);
+                UpdateTrayTelemetryText(true);
+            };
+#endif
             notifyIcon.DoubleClick += delegate { ShowMainWindow(); };
             notifyIcon.MouseMove += delegate { RefreshTrayTelemetryFromHover(); };
-            notifyIcon.MouseClick += delegate { UpdateTrayTelemetryText(true); };
 
             dispatchForm = new Form();
             dispatchForm.ShowInTaskbar = false;
@@ -8793,15 +8863,7 @@ internal static class SmartBackgroundNap
             dispatchForm.Text = "";
             dispatchForm.Show();
 
-#if NET9_0_OR_GREATER
-            dashboardHost = new WpfDashboardHost(delegate
-            {
-                if (uiContext != null)
-                {
-                    uiContext.Post(delegate {  }, null);
-                }
-            });
-#else
+#if !NET9_0_OR_GREATER
             mainWindow = CreateMainWindow();
 #endif
 
@@ -8853,109 +8915,791 @@ internal static class SmartBackgroundNap
         private static Color AccentRose { get { return Color.FromArgb(255, 93, 120); } }
         private static Color AccentNeutral { get { return Color.FromArgb(137, 156, 184); } }
 
+        private const int SystemTrayMenuWidth = 364;
+        private const int SystemTrayItemWidth = 348;
+        private const int SystemTraySubmenuWidth = 318;
+
         private ContextMenuStrip BuildMenu()
         {
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.ShowImageMargin = false;
-            menu.ShowCheckMargin = true;
+            menu.Name = "SmartNapSystemTrayMenu";
             menu.AutoClose = true;
             menu.AutoSize = true;
-            menu.Padding = new Padding(4, 5, 4, 5);
+            menu.DropShadowEnabled = true;
+            menu.ShowImageMargin = false;
+            menu.ShowCheckMargin = false;
+            menu.ImageScalingSize = new Size(18, 18);
+            menu.MinimumSize = new Size(SystemTrayMenuWidth, 0);
+            menu.Padding = new Padding(8);
             menu.Margin = Padding.Empty;
-            menu.BackColor = TrayBg;
-            menu.ForeColor = TrayText;
-            menu.Renderer = new SmartNapCompactTrayRenderer();
+            menu.Font = new Font("Segoe UI Variable Text", 9.2f, FontStyle.Regular);
+            ApplySystemTrayTheme(menu, CreateSystemTrayPalette());
             PopulateTrayMenu(menu);
-            menu.Opening += delegate
-            {
-                PopulateTrayMenu(menu);
-                UpdateTrayTelemetryText(true);
-            };
+            menu.Opening += delegate { UpdateTrayTelemetryText(true); };
+            menu.Opened += delegate { ApplyNativeTrayWindow(menu); };
             return menu;
         }
 
         private void PopulateTrayMenu(ContextMenuStrip menu)
         {
             menu.SuspendLayout();
-            menu.Items.Clear();
+            DisposeTrayMenuItems(menu.Items);
+
+            SystemTrayPalette palette = CreateSystemTrayPalette();
+            ApplySystemTrayTheme(menu, palette);
+
             string mode = GetSessionMode();
             bool motorOn = IsAutomaticEngineEnabled();
             bool startupOn = IsStartupInstalled();
             bool learningOn = IsSmartLearningEnabled();
             bool zeroPingOn = IsNetworkUdpGuardEnabled();
             bool updateAutoOn = LoadAutoUpdateChecks();
-            PowerPlanSnapshot plan = GetActivePowerPlan();
-            string planName = plan == null || String.IsNullOrWhiteSpace(plan.Name) ? "Plano nao identificado" : plan.Name;
 
-            AddPlainTrayLabel(menu, "Smart Nap", true);
-            AddPlainTrayLabel(menu, (motorOn ? "Motor ativo" : "Motor pausado") + " | " + DisplaySessionMode(mode), false);
-            AddPlainTrayLabel(menu, BuildCompactTrayTelemetryText(), false);
-            AddPlainTrayLabel(menu, "Energia: " + TrimTrayText(planName, 42), false);
-            menu.Items.Add(new ToolStripSeparator());
+            AddModernTrayHeader(
+                menu,
+                palette,
+                "Smart Nap",
+                (motorOn ? "Motor ativo" : "Motor pausado") + " - " + DisplaySessionMode(mode),
+                TrimTrayText(BuildCompactTrayTelemetryText(), 58),
+                notifyIcon.Icon,
+                motorOn);
 
-            AddPlainTrayItem(menu, "Abrir painel", false, delegate { ShowMainWindow(); });
-            AddPlainTrayItem(menu, "Otimizar agora", false, delegate { RunFromTray("Otimizar agora", RunApplyNow); });
-            AddPlainTrayItem(menu, motorOn ? "Pausar motor" : "Retomar motor", motorOn, delegate { RunFromTray(motorOn ? "Motor pausado" : "Motor iniciado", motorOn ? (Func<RunResult>)UninstallAutomatic : InstallAutomatic); });
-            menu.Items.Add(new ToolStripSeparator());
+            AddModernTraySeparator(menu);
+            AddModernTrayItem(menu.Items, palette, "Abrir Smart Nap", "Painel principal", "open", delegate { ShowMainWindow(); }, false, false, false, false);
+            AddModernTrayItem(menu.Items, palette, "Otimizar agora", "Passe imediato", "optimize", delegate { RunFromTray("Otimizar agora", RunApplyNow); }, false, true, false, false);
+            AddModernTrayItem(
+                menu.Items,
+                palette,
+                motorOn ? "Pausar motor" : "Retomar motor",
+                motorOn ? "Ativo" : "Pausado",
+                motorOn ? "pause" : "play",
+                delegate { RunFromTray(motorOn ? "Motor pausado" : "Motor iniciado", motorOn ? (Func<RunResult>)UninstallAutomatic : InstallAutomatic); },
+                false,
+                false,
+                false,
+                true);
 
-            AddPlainTrayLabel(menu, "Modo do motor", false);
-            AddPlainModeTrayItem(menu, "Auto", "Auto", mode, "keep");
-            AddPlainModeTrayItem(menu, "Jogos", "Gaming", mode, "keep");
-            AddPlainModeTrayItem(menu, "Competitivo", "Competitive", mode, "keep");
-            AddPlainModeTrayItem(menu, "Live / Streamer", "Streamer", mode, "keep");
-            AddPlainModeTrayItem(menu, "Trabalho", "Work", mode, "keep");
-            AddPlainModeTrayItem(menu, "Foco", "Focus", mode, "keep");
-            menu.Items.Add(new ToolStripSeparator());
+            AddModernTraySeparator(menu);
 
-            AddPlainTrayLabel(menu, "Recursos", false);
-            AddPlainTrayItem(menu, zeroPingOn ? "Zero Ping ligado" : "Zero Ping desligado", zeroPingOn, delegate { RunFromTray(zeroPingOn ? "Zero Ping desligado" : "Zero Ping ligado", delegate { return SetNetworkUdpGuardEnabled(!zeroPingOn); }); });
-            AddPlainTrayItem(menu, learningOn ? "Smart Learning ligado" : "Smart Learning desligado", learningOn, delegate { RunFromTray(learningOn ? "Smart Learning desligado" : "Smart Learning ligado", delegate { return SetSmartLearningEnabled(!learningOn); }); });
-            AddPlainTrayItem(menu, startupOn ? "Inicia com Windows" : "Não inicia com Windows", startupOn, delegate { RunFromTray(startupOn ? "Inicialização desligada" : "Inicialização ligada", startupOn ? (Func<RunResult>)UninstallStartup : InstallStartup); });
-            AddPlainTrayItem(menu, updateAutoOn ? "Updates automáticos ligados" : "Updates automáticos desligados", updateAutoOn, delegate { SaveAutoUpdateChecks(!updateAutoOn); UpdateTrayTelemetryText(true); });
-            AddPlainTrayItem(menu, "Baixar atualização oficial", false, delegate { OpenLatestDownload(); });
-            menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem modes = AddModernTraySubmenu(menu.Items, palette, "Modo da sessão", DisplaySessionMode(mode), "mode");
+            AddModernModeTrayItem(modes, palette, "Auto", "Auto", mode, "auto");
+            AddModernModeTrayItem(modes, palette, "Jogos", "Gaming", mode, "game");
+            AddModernModeTrayItem(modes, palette, "Competitivo", "Competitive", mode, "competitive");
+            AddModernModeTrayItem(modes, palette, "Live", "Streamer", mode, "live");
+            AddModernModeTrayItem(modes, palette, "Trabalho", "Work", mode, "work");
+            AddModernModeTrayItem(modes, palette, "Foco", "Focus", mode, "focus");
 
-            AddPlainTrayItem(menu, "Sair do Smart Nap", false, delegate { ExitFromTray(); });
-            menu.ResumeLayout();
+            int activeResources = (zeroPingOn ? 1 : 0) + (learningOn ? 1 : 0);
+            ToolStripMenuItem resources = AddModernTraySubmenu(menu.Items, palette, "Recursos do motor", activeResources.ToString(CultureInfo.CurrentCulture) + " de 2 ativos", "resources");
+            AddModernTrayItem(
+                resources.DropDownItems,
+                palette,
+                "Zero Ping",
+                zeroPingOn ? "Ligado" : "Desligado",
+                "network",
+                delegate { RunFromTray(zeroPingOn ? "Zero Ping desligado" : "Zero Ping ligado", delegate { return SetNetworkUdpGuardEnabled(!zeroPingOn); }); },
+                zeroPingOn,
+                false,
+                false,
+                true);
+            AddModernTrayItem(
+                resources.DropDownItems,
+                palette,
+                "Smart Learning",
+                learningOn ? "Ligado" : "Desligado",
+                "learning",
+                delegate { RunFromTray(learningOn ? "Smart Learning desligado" : "Smart Learning ligado", delegate { return SetSmartLearningEnabled(!learningOn); }); },
+                learningOn,
+                false,
+                false,
+                true);
+
+            ToolStripMenuItem preferences = AddModernTraySubmenu(menu.Items, palette, "Preferências", startupOn ? "Inicia com Windows" : "Inicialização manual", "preferences");
+            AddModernTrayItem(
+                preferences.DropDownItems,
+                palette,
+                "Iniciar com o Windows",
+                startupOn ? "Ligado" : "Desligado",
+                "startup",
+                delegate { RunFromTray(startupOn ? "Inicialização desligada" : "Inicialização ligada", startupOn ? (Func<RunResult>)UninstallStartup : InstallStartup); },
+                startupOn,
+                false,
+                false,
+                true);
+            AddModernTrayItem(
+                preferences.DropDownItems,
+                palette,
+                "Buscar atualizações automaticamente",
+                updateAutoOn ? "Ligado" : "Desligado",
+                "update",
+                delegate { SaveAutoUpdateChecks(!updateAutoOn); UpdateTrayTelemetryText(true); },
+                updateAutoOn,
+                false,
+                false,
+                true);
+            AddModernTrayItem(preferences.DropDownItems, palette, "Baixar atualização oficial", "GitHub Releases", "download", delegate { OpenLatestDownload(); }, false, false, false, false);
+
+            AddModernTraySeparator(menu);
+            AddModernTrayItem(menu.Items, palette, "Sair do Smart Nap", "", "exit", delegate { ExitFromTray(); }, false, false, true, false);
+            menu.ResumeLayout(true);
         }
 
-        private void AddPlainTrayLabel(ContextMenuStrip menu, string text, bool title)
+        private void AddModernModeTrayItem(ToolStripMenuItem parent, SystemTrayPalette palette, string label, string mode, string currentMode, string glyph)
         {
-            ToolStripMenuItem item = new ToolStripMenuItem(text);
-            item.Enabled = false;
-            item.AutoSize = false;
-            item.Size = new Size(310, title ? 30 : 24);
-            item.Margin = Padding.Empty;
-            item.Padding = new Padding(8, 0, 8, 0);
-            item.BackColor = TrayBg;
-            item.ForeColor = title ? Color.White : TrayMuted;
-            item.Font = new Font("Segoe UI Variable Text", title ? 10.4f : 8.4f, title ? FontStyle.Bold : FontStyle.Regular);
-            menu.Items.Add(item);
+            bool active = String.Equals(NormalizeSessionMode(currentMode), NormalizeSessionMode(mode), StringComparison.OrdinalIgnoreCase);
+            AddModernTrayItem(
+                parent.DropDownItems,
+                palette,
+                label,
+                active ? "Atual" : "",
+                glyph,
+                delegate { RunFromTray("Modo " + label, delegate { return SetSessionMode(mode, "keep"); }); },
+                active,
+                false,
+                false,
+                active);
         }
 
-        private ToolStripMenuItem AddPlainTrayItem(ContextMenuStrip menu, string text, bool active, Action action)
+        private static SystemTrayPalette CreateSystemTrayPalette()
         {
-            ToolStripMenuItem item = new ToolStripMenuItem(text);
-            item.Checked = active;
-            item.AutoSize = false;
-            item.Size = new Size(310, 30);
-            item.Margin = Padding.Empty;
-            item.Padding = new Padding(8, 0, 8, 0);
-            item.BackColor = TrayBg;
-            item.ForeColor = active ? Color.White : TrayText;
-            item.Font = new Font("Segoe UI Variable Text", 9.1f, active ? FontStyle.Bold : FontStyle.Regular);
-            item.Click += delegate { action(); };
-            menu.Items.Add(item);
+            bool light = String.Equals(ResolveWindowThemeMode(uiThemeMode), "light", StringComparison.OrdinalIgnoreCase);
+            return light ? SystemTrayPalette.Light() : SystemTrayPalette.Dark();
+        }
+
+        private static void ApplySystemTrayTheme(ContextMenuStrip menu, SystemTrayPalette palette)
+        {
+            menu.BackColor = palette.Background;
+            menu.ForeColor = palette.Text;
+            menu.Renderer = new SmartNapSystemTrayRenderer(palette);
+        }
+
+        private static void DisposeTrayMenuItems(ToolStripItemCollection items)
+        {
+            List<ToolStripItem> stale = new List<ToolStripItem>();
+            foreach (ToolStripItem item in items)
+            {
+                stale.Add(item);
+            }
+            items.Clear();
+            foreach (ToolStripItem item in stale)
+            {
+                try { item.Dispose(); } catch { }
+            }
+        }
+
+        private static void AddModernTrayHeader(ContextMenuStrip menu, SystemTrayPalette palette, string title, string status, string telemetry, Icon icon, bool healthy)
+        {
+            SystemTrayHeaderVisual visual = new SystemTrayHeaderVisual(title, status, telemetry, icon, healthy);
+            ToolStripLabel header = new ToolStripLabel();
+            header.Name = "SmartNapSystemTrayHeader";
+            header.Tag = visual;
+            header.Text = "";
+            header.AutoSize = false;
+            header.Size = new Size(SystemTrayItemWidth, 76);
+            header.Margin = new Padding(0, 0, 0, 5);
+            header.Padding = Padding.Empty;
+            header.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            header.AccessibleName = visual.Title;
+            header.AccessibleDescription = visual.Status + ". " + visual.Telemetry;
+            menu.Items.Add(header);
+        }
+
+        private static void AddModernTraySeparator(ContextMenuStrip menu)
+        {
+            ToolStripSeparator separator = new ToolStripSeparator();
+            separator.Margin = new Padding(8, 5, 8, 5);
+            menu.Items.Add(separator);
+        }
+
+        private static ToolStripMenuItem AddModernTraySubmenu(ToolStripItemCollection items, SystemTrayPalette palette, string text, string detail, string glyph)
+        {
+            ToolStripMenuItem item = AddModernTrayItem(items, palette, text, detail, glyph, null, false, false, false, false);
+            ConfigureModernTrayDropDown(item.DropDown, palette);
             return item;
         }
 
-        private void AddPlainModeTrayItem(ContextMenuStrip menu, string label, string mode, string currentMode, string energyChoice)
+        private static ToolStripMenuItem AddModernTrayItem(
+            ToolStripItemCollection items,
+            SystemTrayPalette palette,
+            string text,
+            string detail,
+            string glyph,
+            Action action,
+            bool active,
+            bool emphasized,
+            bool destructive,
+            bool statusDetail)
         {
-            bool active = String.Equals(NormalizeSessionMode(currentMode), NormalizeSessionMode(mode), StringComparison.OrdinalIgnoreCase);
-            AddPlainTrayItem(menu, label, active, delegate
+            Color accent = palette.Accent;
+            if (destructive)
             {
-                RunFromTray("Modo " + label, delegate { return SetSessionMode(mode, energyChoice); });
-            });
+                accent = palette.Danger;
+            }
+            else if (String.Equals(glyph, "pause", StringComparison.OrdinalIgnoreCase))
+            {
+                accent = palette.Success;
+            }
+            else if (String.Equals(glyph, "play", StringComparison.OrdinalIgnoreCase))
+            {
+                accent = palette.Warning;
+            }
+            else if (active && (String.Equals(glyph, "network", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(glyph, "learning", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(glyph, "startup", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(glyph, "update", StringComparison.OrdinalIgnoreCase)))
+            {
+                accent = palette.Success;
+            }
+
+            SystemTrayItemVisual visual = new SystemTrayItemVisual(detail, accent, active, emphasized, destructive, statusDetail);
+            ToolStripMenuItem item = new ToolStripMenuItem(text);
+            item.Name = "SmartNapTrayItem_" + Regex.Replace(text ?? "Item", "[^A-Za-z0-9]+", "_").Trim('_');
+            item.Tag = visual;
+            item.AutoSize = false;
+            item.Margin = new Padding(0, 1, 0, 1);
+            item.Padding = new Padding(10, 0, 12, 0);
+            item.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+            item.ImageScaling = ToolStripItemImageScaling.None;
+            item.TextImageRelation = TextImageRelation.ImageBeforeText;
+            item.ImageAlign = ContentAlignment.MiddleLeft;
+            item.TextAlign = ContentAlignment.MiddleLeft;
+            item.Font = new Font("Segoe UI Variable Text", 9.2f, emphasized ? FontStyle.Bold : FontStyle.Regular);
+            item.ForeColor = destructive ? palette.Danger : palette.Text;
+            item.BackColor = palette.Background;
+            item.ToolTipText = String.IsNullOrWhiteSpace(detail) ? text : text + " - " + detail;
+            item.AccessibleDescription = detail ?? "";
+
+            Color iconColor = emphasized || active || destructive || statusDetail ? accent : palette.SecondaryText;
+            item.Image = CreateSystemTrayGlyph(iconColor, glyph);
+            if (action != null)
+            {
+                item.Click += delegate { action(); };
+            }
+
+            items.Add(item);
+            bool nested = item.OwnerItem != null;
+            item.Size = new Size(nested ? SystemTraySubmenuWidth : SystemTrayItemWidth, nested ? 36 : 38);
+            item.Margin = nested ? new Padding(7, 0, 7, 0) : new Padding(8, 0, 8, 0);
+            return item;
+        }
+
+        private static void ConfigureModernTrayDropDown(ToolStripDropDown dropDown, SystemTrayPalette palette)
+        {
+            if (dropDown == null) { return; }
+            dropDown.AutoClose = true;
+            dropDown.AutoSize = true;
+            dropDown.DropShadowEnabled = true;
+            dropDown.Padding = new Padding(7);
+            dropDown.MinimumSize = new Size(SystemTraySubmenuWidth + 14, 0);
+            dropDown.BackColor = palette.Background;
+            dropDown.ForeColor = palette.Text;
+            dropDown.Font = new Font("Segoe UI Variable Text", 9.1f, FontStyle.Regular);
+            dropDown.Renderer = new SmartNapSystemTrayRenderer(palette);
+            ToolStripDropDownMenu menu = dropDown as ToolStripDropDownMenu;
+            if (menu != null)
+            {
+                menu.ShowImageMargin = false;
+                menu.ShowCheckMargin = false;
+                menu.ImageScalingSize = new Size(18, 18);
+            }
+            dropDown.Opened += delegate { ApplyNativeTrayWindow(dropDown); };
+        }
+
+        private static void ApplyNativeTrayWindow(ToolStrip dropDown)
+        {
+            if (dropDown == null || !dropDown.IsHandleCreated) { return; }
+            const int DwmWindowCornerPreference = 33;
+            const int DwmWindowCornerRound = 2;
+            TryDwmSetWindowAttribute(dropDown.Handle, DwmWindowCornerPreference, DwmWindowCornerRound);
+        }
+
+        private static Bitmap CreateSystemTrayGlyph(Color color, string glyph)
+        {
+            const int size = 18;
+            Bitmap bitmap = new Bitmap(size, size);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            using (Pen pen = new Pen(color, 1.6f))
+            using (SolidBrush fill = new SolidBrush(color))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                string key = String.IsNullOrWhiteSpace(glyph) ? "dot" : glyph.Trim().ToLowerInvariant();
+
+                if (key == "open")
+                {
+                    using (GraphicsPath window = RoundedRect(new RectangleF(2.5f, 3.5f, 13f, 11f), 2.5f)) { graphics.DrawPath(pen, window); }
+                    graphics.DrawLine(pen, 3.5f, 6.5f, 14.5f, 6.5f);
+                }
+                else if (key == "optimize")
+                {
+                    graphics.FillPolygon(fill, new PointF[] { new PointF(10.5f, 1.8f), new PointF(4.5f, 9.4f), new PointF(8.6f, 9.4f), new PointF(6.9f, 16.1f), new PointF(13.8f, 7.2f), new PointF(9.8f, 7.2f) });
+                }
+                else if (key == "pause")
+                {
+                    graphics.DrawLine(pen, 6.4f, 4.2f, 6.4f, 13.8f);
+                    graphics.DrawLine(pen, 11.6f, 4.2f, 11.6f, 13.8f);
+                }
+                else if (key == "play")
+                {
+                    graphics.FillPolygon(fill, new PointF[] { new PointF(6.2f, 3.8f), new PointF(14f, 9f), new PointF(6.2f, 14.2f) });
+                }
+                else if (key == "mode")
+                {
+                    graphics.DrawLine(pen, 3f, 5f, 15f, 5f);
+                    graphics.DrawLine(pen, 3f, 9f, 15f, 9f);
+                    graphics.DrawLine(pen, 3f, 13f, 15f, 13f);
+                    graphics.FillEllipse(fill, 6f, 3f, 4f, 4f);
+                    graphics.FillEllipse(fill, 11f, 7f, 4f, 4f);
+                    graphics.FillEllipse(fill, 4f, 11f, 4f, 4f);
+                }
+                else if (key == "resources" || key == "learning")
+                {
+                    graphics.DrawLine(pen, 9f, 2.5f, 9f, 15.5f);
+                    graphics.DrawLine(pen, 2.5f, 9f, 15.5f, 9f);
+                    graphics.DrawLine(pen, 4.4f, 4.4f, 13.6f, 13.6f);
+                    graphics.DrawLine(pen, 13.6f, 4.4f, 4.4f, 13.6f);
+                }
+                else if (key == "preferences")
+                {
+                    graphics.DrawEllipse(pen, 4f, 4f, 10f, 10f);
+                    graphics.DrawEllipse(pen, 7f, 7f, 4f, 4f);
+                    graphics.DrawLine(pen, 9f, 1.8f, 9f, 4f);
+                    graphics.DrawLine(pen, 9f, 14f, 9f, 16.2f);
+                    graphics.DrawLine(pen, 1.8f, 9f, 4f, 9f);
+                    graphics.DrawLine(pen, 14f, 9f, 16.2f, 9f);
+                }
+                else if (key == "network" || key == "competitive")
+                {
+                    graphics.DrawEllipse(pen, 4f, 4f, 10f, 10f);
+                    graphics.DrawEllipse(pen, 7f, 7f, 4f, 4f);
+                    graphics.DrawLine(pen, 9f, 1.5f, 9f, 4f);
+                    graphics.DrawLine(pen, 9f, 14f, 9f, 16.5f);
+                    graphics.DrawLine(pen, 1.5f, 9f, 4f, 9f);
+                    graphics.DrawLine(pen, 14f, 9f, 16.5f, 9f);
+                }
+                else if (key == "startup")
+                {
+                    graphics.DrawArc(pen, 3.5f, 3.5f, 11f, 11f, -55, 290);
+                    graphics.DrawLine(pen, 9f, 2f, 9f, 8.2f);
+                }
+                else if (key == "update")
+                {
+                    graphics.DrawArc(pen, 3.2f, 3.2f, 11.6f, 11.6f, 35, 285);
+                    graphics.DrawLine(pen, 13.1f, 3.1f, 14.9f, 6.2f);
+                    graphics.DrawLine(pen, 14.9f, 6.2f, 11.4f, 6.4f);
+                }
+                else if (key == "download")
+                {
+                    graphics.DrawLine(pen, 9f, 2.5f, 9f, 11f);
+                    graphics.DrawLine(pen, 5.8f, 8.1f, 9f, 11.3f);
+                    graphics.DrawLine(pen, 12.2f, 8.1f, 9f, 11.3f);
+                    graphics.DrawLine(pen, 4f, 15f, 14f, 15f);
+                }
+                else if (key == "game")
+                {
+                    using (GraphicsPath controller = RoundedRect(new RectangleF(2.4f, 5f, 13.2f, 8.3f), 3.4f)) { graphics.DrawPath(pen, controller); }
+                    graphics.DrawLine(pen, 5.2f, 9.1f, 8f, 9.1f);
+                    graphics.DrawLine(pen, 6.6f, 7.7f, 6.6f, 10.5f);
+                    graphics.FillEllipse(fill, 11.4f, 7.7f, 1.8f, 1.8f);
+                }
+                else if (key == "live")
+                {
+                    using (GraphicsPath screen = RoundedRect(new RectangleF(2.5f, 3f, 13f, 10f), 2.2f)) { graphics.DrawPath(pen, screen); }
+                    graphics.DrawLine(pen, 6f, 15.5f, 12f, 15.5f);
+                    graphics.DrawLine(pen, 9f, 13f, 9f, 15.5f);
+                }
+                else if (key == "work")
+                {
+                    using (GraphicsPath bag = RoundedRect(new RectangleF(2.7f, 5.5f, 12.6f, 9f), 2.2f)) { graphics.DrawPath(pen, bag); }
+                    graphics.DrawLine(pen, 6.4f, 5.5f, 6.4f, 3.6f);
+                    graphics.DrawLine(pen, 11.6f, 5.5f, 11.6f, 3.6f);
+                    graphics.DrawLine(pen, 6.4f, 3.6f, 11.6f, 3.6f);
+                }
+                else if (key == "focus")
+                {
+                    graphics.DrawArc(pen, 3.5f, 2.4f, 11f, 13f, 70, 245);
+                    graphics.DrawArc(pen, 6.5f, 2.2f, 8f, 12f, 92, 198);
+                }
+                else if (key == "auto")
+                {
+                    graphics.DrawLine(pen, 9f, 2.5f, 9f, 15.5f);
+                    graphics.DrawLine(pen, 2.5f, 9f, 15.5f, 9f);
+                    graphics.FillEllipse(fill, 7f, 7f, 4f, 4f);
+                }
+                else if (key == "exit")
+                {
+                    graphics.DrawArc(pen, 3.4f, 3.7f, 11.2f, 11.2f, -50, 280);
+                    graphics.DrawLine(pen, 9f, 1.8f, 9f, 8.4f);
+                }
+                else
+                {
+                    graphics.FillEllipse(fill, 6.5f, 6.5f, 5f, 5f);
+                }
+            }
+            return bitmap;
+        }
+
+        private sealed class SystemTrayPalette
+        {
+            public bool IsLight { get; private set; }
+            public Color Background { get; private set; }
+            public Color Surface { get; private set; }
+            public Color Hover { get; private set; }
+            public Color Pressed { get; private set; }
+            public Color Text { get; private set; }
+            public Color SecondaryText { get; private set; }
+            public Color Border { get; private set; }
+            public Color Separator { get; private set; }
+            public Color Accent { get; private set; }
+            public Color AccentSoft { get; private set; }
+            public Color AccentBorder { get; private set; }
+            public Color Success { get; private set; }
+            public Color SuccessSoft { get; private set; }
+            public Color Warning { get; private set; }
+            public Color Danger { get; private set; }
+            public Color DangerSoft { get; private set; }
+
+            private SystemTrayPalette() { }
+
+            public static SystemTrayPalette Light()
+            {
+                return new SystemTrayPalette
+                {
+                    IsLight = true,
+                    Background = Color.FromArgb(247, 247, 249),
+                    Surface = Color.FromArgb(255, 255, 255),
+                    Hover = Color.FromArgb(234, 234, 238),
+                    Pressed = Color.FromArgb(224, 224, 229),
+                    Text = Color.FromArgb(29, 29, 31),
+                    SecondaryText = Color.FromArgb(100, 100, 106),
+                    Border = Color.FromArgb(214, 214, 219),
+                    Separator = Color.FromArgb(224, 224, 228),
+                    Accent = Color.FromArgb(0, 122, 255),
+                    AccentSoft = Color.FromArgb(226, 239, 255),
+                    AccentBorder = Color.FromArgb(156, 203, 255),
+                    Success = Color.FromArgb(36, 138, 61),
+                    SuccessSoft = Color.FromArgb(228, 245, 233),
+                    Warning = Color.FromArgb(198, 106, 0),
+                    Danger = Color.FromArgb(215, 0, 21),
+                    DangerSoft = Color.FromArgb(255, 232, 235)
+                };
+            }
+
+            public static SystemTrayPalette Dark()
+            {
+                return new SystemTrayPalette
+                {
+                    IsLight = false,
+                    Background = Color.FromArgb(28, 28, 30),
+                    Surface = Color.FromArgb(36, 36, 38),
+                    Hover = Color.FromArgb(48, 48, 51),
+                    Pressed = Color.FromArgb(58, 58, 61),
+                    Text = Color.FromArgb(245, 245, 247),
+                    SecondaryText = Color.FromArgb(174, 174, 178),
+                    Border = Color.FromArgb(65, 65, 69),
+                    Separator = Color.FromArgb(58, 58, 62),
+                    Accent = Color.FromArgb(10, 132, 255),
+                    AccentSoft = Color.FromArgb(29, 54, 80),
+                    AccentBorder = Color.FromArgb(48, 103, 158),
+                    Success = Color.FromArgb(48, 209, 88),
+                    SuccessSoft = Color.FromArgb(29, 65, 39),
+                    Warning = Color.FromArgb(255, 159, 10),
+                    Danger = Color.FromArgb(255, 69, 58),
+                    DangerSoft = Color.FromArgb(76, 34, 32)
+                };
+            }
+        }
+
+        private sealed class SystemTrayItemVisual
+        {
+            public string Detail { get; private set; }
+            public Color Accent { get; private set; }
+            public bool Active { get; private set; }
+            public bool Emphasized { get; private set; }
+            public bool Destructive { get; private set; }
+            public bool HighlightDetail { get; private set; }
+
+            public SystemTrayItemVisual(string detail, Color accent, bool active, bool emphasized, bool destructive, bool highlightDetail)
+            {
+                Detail = detail ?? "";
+                Accent = accent;
+                Active = active;
+                Emphasized = emphasized;
+                Destructive = destructive;
+                HighlightDetail = highlightDetail;
+            }
+        }
+
+        private sealed class SystemTrayHeaderVisual
+        {
+            public readonly string Title;
+            public readonly string Status;
+            public readonly string Telemetry;
+            public readonly Icon Icon;
+            public readonly bool Healthy;
+
+            public SystemTrayHeaderVisual(string title, string status, string telemetry, Icon icon, bool healthy)
+            {
+                Title = title ?? "Smart Nap";
+                Status = status ?? "";
+                Telemetry = telemetry ?? "";
+                Icon = icon;
+                Healthy = healthy;
+            }
+        }
+
+        private sealed class SmartNapSystemTrayRenderer : ToolStripProfessionalRenderer
+        {
+            private readonly SystemTrayPalette palette;
+
+            public SmartNapSystemTrayRenderer(SystemTrayPalette palette) : base(new SmartNapSystemTrayColorTable(palette))
+            {
+                this.palette = palette;
+                RoundedEdges = true;
+            }
+
+            protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(palette.Background);
+                RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(1f, e.ToolStrip.Width - 1f), Math.Max(1f, e.ToolStrip.Height - 1f));
+                using (GraphicsPath path = RoundedRect(rect, 14f))
+                using (SolidBrush fill = new SolidBrush(palette.Background))
+                {
+                    e.Graphics.FillPath(fill, path);
+                }
+            }
+
+            protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(1f, e.ToolStrip.Width - 1f), Math.Max(1f, e.ToolStrip.Height - 1f));
+                using (GraphicsPath path = RoundedRect(rect, 14f))
+                using (Pen border = new Pen(palette.Border, 1f))
+                {
+                    e.Graphics.DrawPath(border, path);
+                }
+            }
+
+            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+            {
+                using (SolidBrush fill = new SolidBrush(palette.Background))
+                {
+                    e.Graphics.FillRectangle(fill, e.AffectedBounds);
+                }
+            }
+
+            protected override void OnRenderLabelBackground(ToolStripItemRenderEventArgs e)
+            {
+                SystemTrayHeaderVisual header = e.Item.Tag as SystemTrayHeaderVisual;
+                if (header == null)
+                {
+                    base.OnRenderLabelBackground(e);
+                    return;
+                }
+
+                DrawSystemTrayHeader(e.Graphics, e.Item, header);
+            }
+
+            protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+            {
+                if (e.Image == null) { return; }
+                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                Rectangle imageRect = new Rectangle(14, Math.Max(0, (e.Item.Height - 18) / 2), 18, 18);
+                e.Graphics.DrawImage(e.Image, imageRect);
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+                if (item == null || !item.Enabled) { return; }
+                SystemTrayItemVisual visual = item.Tag as SystemTrayItemVisual;
+                bool hot = item.Selected || item.Pressed;
+                bool active = visual != null && visual.Active;
+                bool emphasized = visual != null && visual.Emphasized;
+                bool destructive = visual != null && visual.Destructive;
+                if (!hot && !active && !emphasized) { return; }
+
+                Color fillColor = palette.Hover;
+                Color borderColor = Color.Transparent;
+                if (item.Pressed)
+                {
+                    fillColor = destructive ? palette.DangerSoft : palette.Pressed;
+                }
+                else if (hot)
+                {
+                    fillColor = destructive ? palette.DangerSoft : palette.Hover;
+                }
+                else if (emphasized)
+                {
+                    fillColor = palette.AccentSoft;
+                    borderColor = palette.AccentBorder;
+                }
+                else if (active)
+                {
+                    fillColor = visual.Accent == palette.Success ? palette.SuccessSoft : palette.AccentSoft;
+                }
+
+                RectangleF rect = new RectangleF(2.5f, 1.5f, Math.Max(16f, item.Width - 5f), Math.Max(16f, item.Height - 3f));
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = RoundedRect(rect, 9f))
+                using (SolidBrush fill = new SolidBrush(fillColor))
+                {
+                    e.Graphics.FillPath(fill, path);
+                    if (borderColor.A > 0)
+                    {
+                        using (Pen border = new Pen(borderColor, 1f))
+                        {
+                            e.Graphics.DrawPath(border, path);
+                        }
+                    }
+                }
+
+                if (active)
+                {
+                    DrawActiveCheck(e.Graphics, item, visual.Accent);
+                }
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+                if (item == null)
+                {
+                    base.OnRenderItemText(e);
+                    return;
+                }
+
+                SystemTrayItemVisual visual = item.Tag as SystemTrayItemVisual;
+                string detail = visual == null ? "" : visual.Detail;
+                bool hasSubmenu = item.DropDownItems.Count > 0;
+                bool active = visual != null && visual.Active;
+                int left = Math.Max(e.TextRectangle.Left, 42);
+                int right = item.Width - 13 - (hasSubmenu ? 18 : 0) - (active ? 22 : 0);
+                int detailWidth = 0;
+                using (Font detailFont = new Font("Segoe UI Variable Text", 8.1f, FontStyle.Regular))
+                {
+                    if (!String.IsNullOrWhiteSpace(detail))
+                    {
+                        detailWidth = Math.Min(132, TextRenderer.MeasureText(e.Graphics, detail, detailFont, new Size(132, item.Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width);
+                        Rectangle detailRect = new Rectangle(Math.Max(left + 60, right - detailWidth), 0, detailWidth, item.Height);
+                        Color detailColor = visual != null && visual.HighlightDetail ? visual.Accent : palette.SecondaryText;
+                        TextRenderer.DrawText(e.Graphics, detail, detailFont, detailRect, detailColor, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                    }
+                }
+
+                int mainRight = String.IsNullOrWhiteSpace(detail) ? right : right - detailWidth - 10;
+                Rectangle mainRect = new Rectangle(left, 0, Math.Max(42, mainRight - left), item.Height);
+                Color textColor = visual != null && visual.Destructive ? palette.Danger : palette.Text;
+                TextRenderer.DrawText(e.Graphics, item.Text, item.Font, mainRect, textColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            }
+
+            protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+            {
+                int y = e.Item.Height / 2;
+                using (Pen line = new Pen(palette.Separator, 1f))
+                {
+                    e.Graphics.DrawLine(line, 12, y, Math.Max(12, e.Item.Width - 12), y);
+                }
+            }
+
+            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int centerX = e.ArrowRectangle.Left + (e.ArrowRectangle.Width / 2);
+                int centerY = e.ArrowRectangle.Top + (e.ArrowRectangle.Height / 2);
+                using (Pen arrow = new Pen(palette.SecondaryText, 1.5f))
+                {
+                    arrow.StartCap = LineCap.Round;
+                    arrow.EndCap = LineCap.Round;
+                    e.Graphics.DrawLine(arrow, centerX - 2, centerY - 4, centerX + 2, centerY);
+                    e.Graphics.DrawLine(arrow, centerX + 2, centerY, centerX - 2, centerY + 4);
+                }
+            }
+
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+            }
+
+            private void DrawSystemTrayHeader(Graphics graphics, ToolStripItem item, SystemTrayHeaderVisual header)
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF panelRect = new RectangleF(1f, 1f, Math.Max(1f, item.Width - 2f), Math.Max(1f, item.Height - 2f));
+                using (GraphicsPath path = RoundedRect(panelRect, 13f))
+                using (SolidBrush fill = new SolidBrush(palette.Surface))
+                using (Pen border = new Pen(palette.Border, 1f))
+                {
+                    graphics.FillPath(fill, path);
+                    graphics.DrawPath(border, path);
+                }
+
+                if (header.Icon != null)
+                {
+                    graphics.DrawIcon(header.Icon, new Rectangle(13, 18, 38, 38));
+                }
+
+                int textX = header.Icon == null ? 15 : 61;
+                using (Font titleFont = new Font("Segoe UI Variable Display", 11.2f, FontStyle.Bold))
+                using (Font statusFont = new Font("Segoe UI Variable Text", 8.9f, FontStyle.Bold))
+                using (Font telemetryFont = new Font("Segoe UI Variable Text", 8.0f, FontStyle.Regular))
+                using (SolidBrush statusDot = new SolidBrush(header.Healthy ? palette.Success : palette.Warning))
+                {
+                    TextRenderer.DrawText(graphics, header.Title, titleFont, new Rectangle(textX, 11, item.Width - textX - 14, 22), palette.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    graphics.FillEllipse(statusDot, textX, 38, 7, 7);
+                    TextRenderer.DrawText(graphics, header.Status, statusFont, new Rectangle(textX + 13, 33, item.Width - textX - 27, 18), header.Healthy ? palette.Success : palette.Warning, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    TextRenderer.DrawText(graphics, header.Telemetry, telemetryFont, new Rectangle(textX, 53, item.Width - textX - 14, 16), palette.SecondaryText, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                }
+            }
+
+            private static void DrawActiveCheck(Graphics graphics, ToolStripMenuItem item, Color color)
+            {
+                int arrowInset = item.DropDownItems.Count > 0 ? 18 : 0;
+                Rectangle rect = new Rectangle(item.Width - 28 - arrowInset, (item.Height - 14) / 2, 14, 14);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush soft = new SolidBrush(Color.FromArgb(36, color)))
+                using (Pen border = new Pen(Color.FromArgb(190, color), 1f))
+                using (Pen check = new Pen(color, 1.7f))
+                {
+                    graphics.FillEllipse(soft, rect);
+                    graphics.DrawEllipse(border, rect);
+                    check.StartCap = LineCap.Round;
+                    check.EndCap = LineCap.Round;
+                    graphics.DrawLines(check, new Point[]
+                    {
+                        new Point(rect.Left + 3, rect.Top + 7),
+                        new Point(rect.Left + 6, rect.Top + 10),
+                        new Point(rect.Left + 11, rect.Top + 4)
+                    });
+                }
+            }
+        }
+
+        private sealed class SmartNapSystemTrayColorTable : ProfessionalColorTable
+        {
+            private readonly SystemTrayPalette palette;
+
+            public SmartNapSystemTrayColorTable(SystemTrayPalette palette)
+            {
+                this.palette = palette;
+                UseSystemColors = false;
+            }
+
+            public override Color ToolStripDropDownBackground { get { return palette.Background; } }
+            public override Color ImageMarginGradientBegin { get { return palette.Background; } }
+            public override Color ImageMarginGradientMiddle { get { return palette.Background; } }
+            public override Color ImageMarginGradientEnd { get { return palette.Background; } }
+            public override Color MenuBorder { get { return palette.Border; } }
+            public override Color MenuItemBorder { get { return palette.AccentBorder; } }
+            public override Color MenuItemSelected { get { return palette.Hover; } }
+            public override Color MenuItemSelectedGradientBegin { get { return palette.Hover; } }
+            public override Color MenuItemSelectedGradientEnd { get { return palette.Hover; } }
+            public override Color MenuItemPressedGradientBegin { get { return palette.Pressed; } }
+            public override Color MenuItemPressedGradientEnd { get { return palette.Pressed; } }
+            public override Color SeparatorDark { get { return palette.Separator; } }
+            public override Color SeparatorLight { get { return palette.Separator; } }
         }
 
         private void AddTrayHeader(ContextMenuStrip menu, string title, string subtitle, Icon icon)
@@ -9322,6 +10066,11 @@ internal static class SmartBackgroundNap
                 localAutoEngineTimer = null;
             }
             try { showDashboardEvent.Set(); } catch { }
+#if !NET9_0_OR_GREATER
+            try { trayMenu.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { }
+            try { notifyIcon.ContextMenuStrip = null; } catch { }
+            try { trayMenu.Dispose(); } catch { }
+#endif
             notifyIcon.Visible = false;
             notifyIcon.Dispose();
             try { dispatchForm.Close(); } catch { }
@@ -9333,6 +10082,94 @@ internal static class SmartBackgroundNap
 #endif
             Application.Exit();
         }
+
+#if NET9_0_OR_GREATER
+        private TrayFlyoutModel BuildTrayFlyoutModel()
+        {
+            TrayFlyoutModel model = new TrayFlyoutModel();
+            model.SessionMode = GetSessionMode();
+            model.SessionModeLabel = DisplaySessionMode(model.SessionMode);
+            model.MotorOn = IsAutomaticEngineEnabled();
+            model.StartupOn = IsStartupInstalled();
+            model.LearningOn = IsSmartLearningEnabled();
+            model.ZeroPingOn = IsNetworkUdpGuardEnabled();
+            model.UpdateAutoOn = LoadAutoUpdateChecks();
+            model.Telemetry = TrimTrayText(BuildCompactTrayTelemetryText(), 72);
+            model.ThemeMode = uiThemeMode;
+            return model;
+        }
+
+        private void ShowTrayFlyout()
+        {
+            dashboardHost.ShowTrayFlyout(BuildTrayFlyoutModel(), delegate(string commandId)
+            {
+                Action run = delegate { ExecuteTrayFlyoutCommand(commandId); };
+                if (uiContext != null)
+                {
+                    uiContext.Post(delegate { run(); }, null);
+                    return;
+                }
+                try
+                {
+                    if (dispatchForm != null && dispatchForm.IsHandleCreated)
+                    {
+                        dispatchForm.BeginInvoke(run);
+                        return;
+                    }
+                }
+                catch
+                {
+                }
+                run();
+            });
+        }
+
+        private void ExecuteTrayFlyoutCommand(string commandId)
+        {
+            if (String.IsNullOrWhiteSpace(commandId)) { return; }
+            if (String.Equals(commandId, "open", StringComparison.OrdinalIgnoreCase)) { ShowMainWindow(); return; }
+            if (String.Equals(commandId, "optimize", StringComparison.OrdinalIgnoreCase)) { RunFromTray("Otimizar agora", RunApplyNow); return; }
+            if (String.Equals(commandId, "toggle-motor", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsAutomaticEngineEnabled();
+                RunFromTray(enabled ? "Motor pausado" : "Motor iniciado", enabled ? (Func<RunResult>)UninstallAutomatic : InstallAutomatic);
+                return;
+            }
+            if (commandId.StartsWith("mode:", StringComparison.OrdinalIgnoreCase))
+            {
+                string mode = commandId.Substring("mode:".Length);
+                RunFromTray("Modo " + DisplaySessionMode(mode), delegate { return SetSessionMode(mode, "keep"); });
+                return;
+            }
+            if (String.Equals(commandId, "toggle-zero-ping", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsNetworkUdpGuardEnabled();
+                RunFromTray(enabled ? "Zero Ping desligado" : "Zero Ping ligado", delegate { return SetNetworkUdpGuardEnabled(!enabled); });
+                return;
+            }
+            if (String.Equals(commandId, "toggle-learning", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsSmartLearningEnabled();
+                RunFromTray(enabled ? "Smart Learning desligado" : "Smart Learning ligado", delegate { return SetSmartLearningEnabled(!enabled); });
+                return;
+            }
+            if (String.Equals(commandId, "toggle-startup", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsStartupInstalled();
+                RunFromTray(enabled ? "Inicialização desligada" : "Inicialização ligada", enabled ? (Func<RunResult>)UninstallStartup : InstallStartup);
+                return;
+            }
+            if (String.Equals(commandId, "toggle-update-auto", StringComparison.OrdinalIgnoreCase))
+            {
+                SaveAutoUpdateChecks(!LoadAutoUpdateChecks());
+                UpdateTrayTelemetryText(true);
+                dashboardHost.RefreshStatus();
+                return;
+            }
+            if (String.Equals(commandId, "download", StringComparison.OrdinalIgnoreCase)) { OpenLatestDownload(); return; }
+            if (String.Equals(commandId, "exit", StringComparison.OrdinalIgnoreCase)) { ExitFromTray(); }
+        }
+#endif
 
         private string DisplaySessionMode(string mode)
         {
@@ -10664,6 +11501,38 @@ internal static class SmartBackgroundNap
     private static readonly Dictionary<string, string> GameCoverDataUrlCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private static readonly object GameCoverDataUrlLock = new object();
 
+    private static Dictionary<string, byte[]> LoadModernFrontendResources()
+    {
+        Dictionary<string, byte[]> resources = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        Assembly assembly = Assembly.GetExecutingAssembly();
+
+        foreach (string resourceName in assembly.GetManifestResourceNames())
+        {
+            if (!resourceName.StartsWith(FrontendResourcePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string relativePath = resourceName.Substring(FrontendResourcePrefix.Length).Replace('\\', '/').TrimStart('/');
+            if (String.IsNullOrWhiteSpace(relativePath) || relativePath.Contains("..", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            using (Stream stream = assembly.GetManifestResourceStream(resourceName))
+            {
+                if (stream == null) { continue; }
+                using (MemoryStream memory = new MemoryStream())
+                {
+                    stream.CopyTo(memory);
+                    resources[relativePath] = memory.ToArray();
+                }
+            }
+        }
+
+        return resources;
+    }
+
     private static string GetGameCoverDataUrl(string gameId)
     {
         string id = (gameId ?? "").Trim().ToLowerInvariant();
@@ -10713,6 +11582,8 @@ internal static class SmartBackgroundNap
         private System.Windows.Threading.Dispatcher dispatcher;
         private System.Windows.Window window;
         private IDashboardWindow dashboardWindow;
+        private SmartNapTrayFlyout trayFlyout;
+        private DateTime lastTrayFlyoutClosedAtUtc = DateTime.MinValue;
         private Exception startupException;
         private volatile bool allowClose;
 
@@ -10735,6 +11606,7 @@ internal static class SmartBackgroundNap
 
             dispatcher.BeginInvoke(new Action(delegate
             {
+                CloseTrayFlyoutCore();
                 EnsureWindow();
                 dashboardWindow.RefreshStatus();
                 if (!window.IsVisible)
@@ -10766,6 +11638,33 @@ internal static class SmartBackgroundNap
             }));
         }
 
+        public void ShowTrayFlyout(TrayFlyoutModel model, Action<string> commandCallback)
+        {
+            if (!WaitUntilReady()) { return; }
+            dispatcher.BeginInvoke(new Action(delegate
+            {
+                bool wasOpen = trayFlyout != null && trayFlyout.IsVisible;
+                CloseTrayFlyoutCore();
+                if (wasOpen) { return; }
+                if ((DateTime.UtcNow - lastTrayFlyoutClosedAtUtc).TotalMilliseconds < 180.0) { return; }
+
+                SmartNapTrayFlyout flyout = new SmartNapTrayFlyout(model, commandCallback);
+                trayFlyout = flyout;
+                flyout.Closed += delegate
+                {
+                    lastTrayFlyoutClosedAtUtc = DateTime.UtcNow;
+                    if (Object.ReferenceEquals(trayFlyout, flyout)) { trayFlyout = null; }
+                };
+                flyout.ShowNearCursor();
+            }));
+        }
+
+        public void CloseTrayFlyout()
+        {
+            if (!ready.IsSet || dispatcher == null) { return; }
+            dispatcher.BeginInvoke(new Action(CloseTrayFlyoutCore));
+        }
+
         public void Shutdown()
         {
             allowClose = true;
@@ -10775,6 +11674,7 @@ internal static class SmartBackgroundNap
                 {
                     try
                     {
+                        CloseTrayFlyoutCore();
                         if (window != null)
                         {
                             window.Close();
@@ -10807,6 +11707,14 @@ internal static class SmartBackgroundNap
                 throw new InvalidOperationException("WPF dashboard could not start.", startupException);
             }
             return dispatcher != null;
+        }
+
+        private void CloseTrayFlyoutCore()
+        {
+            SmartNapTrayFlyout current = trayFlyout;
+            trayFlyout = null;
+            if (current == null) { return; }
+            try { current.Close(); } catch { }
         }
 
         private void Run()
@@ -10962,8 +11870,7 @@ internal static class SmartBackgroundNap
         private const int HtBottomLeft = 16;
         private const int HtBottomRight = 17;
         private const double ResizeBorderSize = 18.0;
-        private const double DragBandHeight = 54.0;
-        private const double WindowButtonReserveWidth = 128.0;
+        private const double DragRestoreTitleOffset = 24.0;
         private const double ResponsiveMinWindowWidth = 560.0;
         private const double ResponsiveMinWindowHeight = 460.0;
         [DllImport("user32.dll", EntryPoint = "ReleaseCapture")]
@@ -10985,15 +11892,15 @@ internal static class SmartBackgroundNap
             ResizeMode = System.Windows.ResizeMode.CanResize;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
-            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(5, 9, 15));
+            Background = System.Windows.Media.Brushes.Transparent;
             Icon = LoadWebViewWindowIcon(iconPath);
             ApplyResponsiveWindowBounds();
             SourceInitialized += delegate { InstallNativeWindowChrome(); };
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
 
             webView = new WebView2();
             System.Windows.Controls.Grid host = new System.Windows.Controls.Grid();
             host.Children.Add(webView);
-            host.Children.Add(CreateDragOverlay());
             Content = host;
 
             Loaded += async delegate
@@ -11021,6 +11928,7 @@ internal static class SmartBackgroundNap
                     StopDashboardActivity();
                 }
             };
+            Closed += delegate { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemUserPreferenceChanged; };
 
             refreshTimer = new System.Windows.Threading.DispatcherTimer();
             refreshTimer.Interval = TimeSpan.FromSeconds(60);
@@ -11062,7 +11970,7 @@ internal static class SmartBackgroundNap
             try
             {
                 System.Windows.Interop.WindowInteropHelper helper = new System.Windows.Interop.WindowInteropHelper(this);
-                ApplyDarkWindowFrame(helper.Handle);
+                ApplyThemeWindowFrame(helper.Handle, uiThemeMode);
                 if (WindowStyle == System.Windows.WindowStyle.None)
                 {
                     System.Windows.Interop.HwndSource source = System.Windows.PresentationSource.FromVisual(this) as System.Windows.Interop.HwndSource;
@@ -11076,6 +11984,15 @@ internal static class SmartBackgroundNap
             catch
             {
             }
+        }
+
+        private void OnSystemUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                ApplyThemeWindowFrame(new System.Windows.Interop.WindowInteropHelper(this).Handle, uiThemeMode);
+                SendState();
+            }));
         }
 
         private void ApplyInitialMaximizedWindow()
@@ -11120,13 +12037,6 @@ internal static class SmartBackgroundNap
                 if (top) { handled = true; return new IntPtr(HtTop); }
                 if (bottom) { handled = true; return new IntPtr(HtBottom); }
             }
-
-            if (point.Y >= 0 && point.Y < DragBandHeight && point.X >= 0 && point.X < width - WindowButtonReserveWidth)
-            {
-                handled = true;
-                return new IntPtr(HtCaption);
-            }
-
             handled = true;
             return new IntPtr(HtClient);
         }
@@ -11191,23 +12101,67 @@ internal static class SmartBackgroundNap
             }
         }
 
-        private System.Windows.FrameworkElement CreateDragOverlay()
+        private static double ClampDragValue(double value, double min, double max)
         {
-            System.Windows.Controls.Border overlay = new System.Windows.Controls.Border();
-            overlay.Background = System.Windows.Media.Brushes.Transparent;
-            overlay.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
-            overlay.VerticalAlignment = System.Windows.VerticalAlignment.Top;
-            overlay.Margin = new System.Windows.Thickness(78.0, 0.0, WindowButtonReserveWidth, 0.0);
-            overlay.Height = DragBandHeight;
-            overlay.Cursor = System.Windows.Input.Cursors.SizeAll;
-            overlay.MouseLeftButtonDown += delegate(object sender, System.Windows.Input.MouseButtonEventArgs e)
-            {
-                e.Handled = true;
-                BeginNativeDrag();
-            };
-            return overlay;
+            if (Double.IsNaN(value) || Double.IsInfinity(value)) { return min; }
+            if (max < min) { return min; }
+            if (value < min) { return min; }
+            if (value > max) { return max; }
+            return value;
         }
-        private void BeginWebDrag(IDictionary<string, object> message)
+        private System.Windows.Point ScreenPixelsToDips(double screenX, double screenY)
+        {
+            if (screenX <= 0.0 && screenY <= 0.0)
+            {
+                System.Drawing.Point cursor = System.Windows.Forms.Control.MousePosition;
+                screenX = cursor.X;
+                screenY = cursor.Y;
+            }
+
+            try
+            {
+                System.Windows.PresentationSource source = System.Windows.PresentationSource.FromVisual(this);
+                if (source != null && source.CompositionTarget != null)
+                {
+                    return source.CompositionTarget.TransformFromDevice.Transform(new System.Windows.Point(screenX, screenY));
+                }
+            }
+            catch
+            {
+            }
+
+            return new System.Windows.Point(screenX, screenY);
+        }
+
+        private void RestoreManualMaximizedForDrag(double screenX, double screenY)
+        {
+            if (!manualMaximized && WindowState != System.Windows.WindowState.Maximized)
+            {
+                return;
+            }
+
+            System.Windows.Point screenPoint = ScreenPixelsToDips(screenX, screenY);
+            screenX = screenPoint.X;
+            screenY = screenPoint.Y;
+
+            System.Windows.Rect workArea = GetCurrentWindowWorkArea();
+            double currentLeft = Double.IsNaN(Left) ? workArea.Left : Left;
+            double currentWidth = ActualWidth > 0.0 ? ActualWidth : Width;
+            if (currentWidth <= 0.0) { currentWidth = workArea.Width; }
+            double cursorRatio = ClampDragValue((screenX - currentLeft) / currentWidth, 0.12, 0.88);
+            double restoreWidth = restoreWindowRect.Width > 0.0 ? restoreWindowRect.Width : Math.Min(1440.0, workArea.Width - 48.0);
+            double restoreHeight = restoreWindowRect.Height > 0.0 ? restoreWindowRect.Height : Math.Min(820.0, workArea.Height - 48.0);
+            restoreWidth = ClampDragValue(restoreWidth, MinWidth, Math.Max(MinWidth, workArea.Width - 20.0));
+            restoreHeight = ClampDragValue(restoreHeight, MinHeight, Math.Max(MinHeight, workArea.Height - 20.0));
+            manualMaximized = false;
+            WindowState = System.Windows.WindowState.Normal;
+            Width = restoreWidth;
+            Height = restoreHeight;
+            Left = ClampDragValue(screenX - (restoreWidth * cursorRatio), workArea.Left + 8.0, workArea.Right - restoreWidth - 8.0);
+            Top = ClampDragValue(screenY - DragRestoreTitleOffset, workArea.Top + 4.0, workArea.Bottom - 48.0);
+        }
+
+        private void BeginWindowDrag(double pointerX, double pointerY, double screenX, double screenY)
         {
             try
             {
@@ -11215,16 +12169,13 @@ internal static class SmartBackgroundNap
                 {
                     WindowState = System.Windows.WindowState.Normal;
                 }
-                if (manualMaximized)
-                {
-                    ToggleManualMaximize();
-                }
 
+                RestoreManualMaximizedForDrag(screenX, screenY);
                 webDragActive = true;
-                webDragStartX = GetDouble(message, "x");
-                webDragStartY = GetDouble(message, "y");
-                webDragStartLeft = Left;
-                webDragStartTop = Top;
+                webDragStartX = pointerX;
+                webDragStartY = pointerY;
+                webDragStartLeft = Double.IsNaN(Left) ? 0.0 : Left;
+                webDragStartTop = Double.IsNaN(Top) ? 0.0 : Top;
             }
             catch
             {
@@ -11232,7 +12183,7 @@ internal static class SmartBackgroundNap
             }
         }
 
-        private void MoveWebDrag(IDictionary<string, object> message)
+        private void MoveWindowDrag(double pointerX, double pointerY)
         {
             if (!webDragActive)
             {
@@ -11241,10 +12192,8 @@ internal static class SmartBackgroundNap
 
             try
             {
-                double x = GetDouble(message, "x");
-                double y = GetDouble(message, "y");
-                double nextLeft = webDragStartLeft + (x - webDragStartX);
-                double nextTop = webDragStartTop + (y - webDragStartY);
+                double nextLeft = webDragStartLeft + (pointerX - webDragStartX);
+                double nextTop = webDragStartTop + (pointerY - webDragStartY);
                 System.Windows.Rect workArea = GetVirtualDragBounds();
                 double minLeft = workArea.Left - Math.Max(0.0, Width - 96.0);
                 double maxLeft = workArea.Right - 96.0;
@@ -11258,22 +12207,50 @@ internal static class SmartBackgroundNap
                 webDragActive = false;
             }
         }
+
+        private void BeginWebDrag(IDictionary<string, object> message)
+        {
+            double clientX = GetDouble(message, "clientX");
+            double clientY = GetDouble(message, "clientY");
+            if (clientX <= 0.0 && clientY <= 0.0)
+            {
+                clientX = GetDouble(message, "x");
+                clientY = GetDouble(message, "y");
+            }
+
+            BeginWindowDrag(clientX, clientY, GetDouble(message, "x"), GetDouble(message, "y"));
+        }
+
+        private void MoveWebDrag(IDictionary<string, object> message)
+        {
+            double clientX = GetDouble(message, "clientX");
+            double clientY = GetDouble(message, "clientY");
+            if (clientX <= 0.0 && clientY <= 0.0)
+            {
+                clientX = GetDouble(message, "x");
+                clientY = GetDouble(message, "y");
+            }
+
+            MoveWindowDrag(clientX, clientY);
+        }
         private void BeginNativeDrag()
+        {
+            System.Drawing.Point cursor = System.Windows.Forms.Control.MousePosition;
+            BeginNativeDrag(cursor.X, cursor.Y);
+        }
+
+        private void BeginNativeDrag(double screenX, double screenY)
         {
             try
             {
-                if (manualMaximized)
-                {
-                    ToggleManualMaximize();
-                }
-
+                RestoreManualMaximizedForDrag(screenX, screenY);
                 System.Windows.Interop.WindowInteropHelper helper = new System.Windows.Interop.WindowInteropHelper(this);
                 ReleaseCaptureForDrag();
+                try { DragMove(); return; } catch { }
                 SendMessageForDrag(helper.Handle, 0xA1, new IntPtr(HtCaption), IntPtr.Zero);
             }
             catch
             {
-                try { DragMove(); } catch { }
             }
         }
         private void ToggleManualMaximize()
@@ -11322,6 +12299,7 @@ internal static class SmartBackgroundNap
                     "--disable-features=msWebOOUI,msPdfOOUI --disable-background-networking");
                 CoreWebView2Environment environment = await CoreWebView2Environment.CreateAsync(null, dataFolder, options);
                 await webView.EnsureCoreWebView2Async(environment);
+                webView.DefaultBackgroundColor = System.Drawing.Color.Transparent;
                 webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
                 webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 webView.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
@@ -11331,7 +12309,17 @@ internal static class SmartBackgroundNap
                     webReady = true;
                     SendState();
                 };
-                webView.NavigateToString(BuildHtml());
+                if (!modernFrontendResources.Value.ContainsKey("index.html"))
+                {
+                    webView.NavigateToString(BuildMissingModernFrontendHtml());
+                    return;
+                }
+
+                webView.CoreWebView2.AddWebResourceRequestedFilter(
+                    FrontendBaseUrl + "*",
+                    CoreWebView2WebResourceContext.All);
+                webView.CoreWebView2.WebResourceRequested += OnFrontendWebResourceRequested;
+                webView.CoreWebView2.Navigate(FrontendBaseUrl + "index.html");
             }
             catch (Exception ex)
             {
@@ -11401,6 +12389,14 @@ internal static class SmartBackgroundNap
                 if (String.Equals(action, "setThemeMode", StringComparison.OrdinalIgnoreCase))
                 {
                     SaveUiThemeMode(GetString(message, "themeMode"));
+                    ApplyThemeWindowFrame(new System.Windows.Interop.WindowInteropHelper(this).Handle, uiThemeMode);
+                    SendState();
+                    return;
+                }
+                if (String.Equals(action, "setWindowMaterial", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveUiWindowMaterialMode(GetString(message, "materialMode"));
+                    ApplyThemeWindowFrame(new System.Windows.Interop.WindowInteropHelper(this).Handle, uiThemeMode);
                     SendState();
                     return;
                 }
@@ -11418,9 +12414,10 @@ internal static class SmartBackgroundNap
                 {
                     webDragActive = false;
                     return;
-                }                if (String.Equals(action, "drag", StringComparison.OrdinalIgnoreCase))
+                }
+                if (String.Equals(action, "drag", StringComparison.OrdinalIgnoreCase))
                 {
-                    BeginNativeDrag();
+                    BeginNativeDrag(GetDouble(message, "x"), GetDouble(message, "y"));
                     return;
                 }
                 if (String.Equals(action, "minimize", StringComparison.OrdinalIgnoreCase))
@@ -13025,13 +14022,18 @@ internal static class SmartBackgroundNap
             state.Creator = CreatorLine;
             state.Language = String.IsNullOrWhiteSpace(uiLanguage) ? "" : uiLanguage;
             state.ThemeMode = String.IsNullOrWhiteSpace(uiThemeMode) ? "system" : uiThemeMode;
+            state.WindowMaterialMode = String.IsNullOrWhiteSpace(uiWindowMaterialMode) ? "system" : uiWindowMaterialMode;
+            state.EffectiveWindowMaterial = ResolveEffectiveWindowMaterial(uiWindowMaterialMode);
+            state.WindowMaterialSupported = IsAppliedWindowMaterialSupported();
             state.FirstRun = String.IsNullOrWhiteSpace(uiLanguage);
             state.LowImpactRuntimeAvailable = true;
             state.LowImpactRuntimeActive = lowImpactRuntimeActive;
             state.LowImpactRuntimeReason = lowImpactRuntimeReason ?? "";
             state.LowImpactRuntimeCadenceSeconds = lowImpactRuntimeCadenceSeconds;
             state.AutoMode = autoInstalled;
+            state.AutoInstalled = autoInstalled;
             state.Startup = startupInstalled;
+            state.StartupInstalled = startupInstalled;
             state.SessionMode = GetSessionMode();
             PowerPlanSnapshot activePowerPlan = GetActivePowerPlan();
             PowerPlanSnapshot previousPowerPlan = LoadPreviousPowerPlan();
@@ -13943,14 +14945,15 @@ internal static class SmartBackgroundNap
         private List<string> BuildEvents(bool autoInstalled, string heartbeat, string lastEventAge, string nextPass, CoreServiceSnapshot coreService)
         {
             List<string> events = new List<string>();
+            HashSet<string> eventSignatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!String.IsNullOrWhiteSpace(activeUiEventLine))
             {
-                events.Add(activeUiEventLine);
+                AddDashboardEvent(events, eventSignatures, activeUiEventLine);
             }
-            events.Add("LIVE " + heartbeat + "  event " + lastEventAge + "  next " + nextPass);
+            AddDashboardEvent(events, eventSignatures, "LIVE " + heartbeat + "  event " + lastEventAge + "  next " + nextPass);
             if (coreService != null && (coreService.NeedsAttention || coreService.AutoTaskKicked || String.Equals(coreService.Health, "Recovering", StringComparison.OrdinalIgnoreCase)))
             {
-                events.Add(DateTime.Now.ToString("HH:mm:ss", CultureInfo.CurrentCulture) +
+                AddDashboardEvent(events, eventSignatures, DateTime.Now.ToString("HH:mm:ss", CultureInfo.CurrentCulture) +
                     " action=core-service health=" + SanitizeLogToken(coreService.Health) +
                     " status=" + SanitizeLogToken(coreService.Status) +
                     " operation=" + SanitizeLogToken(coreService.Action) +
@@ -13958,14 +14961,42 @@ internal static class SmartBackgroundNap
             }
             if (autoInstalled)
             {
-                events.Add("WATCH motor automatico ativo; ciclos e foco protegidos");
+                AddDashboardEvent(events, eventSignatures, "WATCH motor automatico ativo; ciclos e foco protegidos");
             }
             List<string> lines = ReadLastLines(logPath, 10);
             for (int i = lines.Count - 1; i >= 0; i--)
             {
-                events.Add(FormatActivityLine(lines[i]));
+                AddDashboardEvent(events, eventSignatures, FormatActivityLine(lines[i]));
             }
             return events;
+        }
+
+        private static void AddDashboardEvent(List<string> events, HashSet<string> signatures, string line)
+        {
+            if (events == null || String.IsNullOrWhiteSpace(line)) { return; }
+            string signature = BuildDashboardEventSignature(line);
+            if (!String.IsNullOrWhiteSpace(signature) && signatures != null)
+            {
+                if (signatures.Contains(signature)) { return; }
+                signatures.Add(signature);
+            }
+            events.Add(line);
+        }
+
+        private static string BuildDashboardEventSignature(string line)
+        {
+            if (String.IsNullOrWhiteSpace(line)) { return ""; }
+            Match match = Regex.Match(line, @"\bPOLICY\b\s+(?<process>.*?)\s*->\s*(?<policy>[A-Za-z]+)", RegexOptions.IgnoreCase);
+            if (!match.Success) { return ""; }
+            string process = NormalizeDashboardEventSignatureToken(match.Groups["process"].Value);
+            string policy = NormalizeDashboardEventSignatureToken(match.Groups["policy"].Value);
+            if (String.IsNullOrWhiteSpace(process) || String.IsNullOrWhiteSpace(policy)) { return ""; }
+            return "policy|" + process + "|" + policy;
+        }
+
+        private static string NormalizeDashboardEventSignatureToken(string value)
+        {
+            return Regex.Replace(value ?? "", @"[\s_]+", " ").Trim().ToLowerInvariant();
         }
 
         private string BuildLastEventAgeText()
@@ -14558,34 +15589,78 @@ internal static class SmartBackgroundNap
             return value.ToString("0.0", CultureInfo.CurrentCulture);
         }
 
-        private string LoadDashboardHtml()
+        private void OnFrontendWebResourceRequested(object sender, CoreWebView2WebResourceRequestedEventArgs args)
         {
             try
             {
-                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourcePrefix + "dashboard_html"))
+                Uri uri;
+                if (!Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out uri) ||
+                    !String.Equals(uri.Host, "app.smartnap.local", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (stream == null) { return ""; }
-                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        return reader.ReadToEnd();
-                    }
+                    return;
                 }
+
+                string path = Uri.UnescapeDataString(uri.AbsolutePath ?? "").TrimStart('/').Replace('\\', '/');
+                if (String.IsNullOrWhiteSpace(path)) { path = "index.html"; }
+                if (path.Contains("..", StringComparison.Ordinal))
+                {
+                    args.Response = CreateFrontendResponse(Array.Empty<byte>(), 400, "Bad Request", "text/plain; charset=utf-8", false);
+                    return;
+                }
+
+                byte[] content;
+                if (!modernFrontendResources.Value.TryGetValue(path, out content))
+                {
+                    args.Response = CreateFrontendResponse(Encoding.UTF8.GetBytes("Smart Nap UI resource not found."), 404, "Not Found", "text/plain; charset=utf-8", false);
+                    return;
+                }
+
+                args.Response = CreateFrontendResponse(content, 200, "OK", GetFrontendContentType(path), !String.Equals(path, "index.html", StringComparison.OrdinalIgnoreCase));
             }
             catch
             {
-                return "";
+                args.Response = CreateFrontendResponse(Encoding.UTF8.GetBytes("Smart Nap UI resource error."), 500, "Internal Server Error", "text/plain; charset=utf-8", false);
             }
         }
 
-        private string BuildHtml()
+        private CoreWebView2WebResourceResponse CreateFrontendResponse(byte[] content, int statusCode, string reason, string contentType, bool immutable)
         {
-            string dashboardHtml = LoadDashboardHtml();
-            if (!String.IsNullOrWhiteSpace(dashboardHtml))
-            {
-                return dashboardHtml;
-            }
+            string cacheControl = immutable ? "public, max-age=31536000, immutable" : "no-cache";
+            string headers = "Content-Type: " + contentType + "\r\n" +
+                "Cache-Control: " + cacheControl + "\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "Content-Security-Policy: default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n";
+            return webView.CoreWebView2.Environment.CreateWebResourceResponse(
+                new MemoryStream(content ?? Array.Empty<byte>(), false),
+                statusCode,
+                reason,
+                headers);
+        }
 
-            return @"<!doctype html><html><head><meta charset='utf-8'><title>Smart Nap</title></head><body style='margin:0;background:#050505;color:#f5f5f7;font-family:Segoe UI,system-ui,sans-serif;display:grid;place-items:center;height:100vh'><section><h1>Smart Nap</h1><p>Dashboard embedded resource not found.</p></section></body></html>";
+        private static string GetFrontendContentType(string path)
+        {
+            string extension = Path.GetExtension(path ?? "").ToLowerInvariant();
+            switch (extension)
+            {
+                case ".html": return "text/html; charset=utf-8";
+                case ".css": return "text/css; charset=utf-8";
+                case ".js": return "text/javascript; charset=utf-8";
+                case ".json": return "application/json; charset=utf-8";
+                case ".svg": return "image/svg+xml";
+                case ".png": return "image/png";
+                case ".jpg":
+                case ".jpeg": return "image/jpeg";
+                case ".webp": return "image/webp";
+                case ".ico": return "image/x-icon";
+                case ".woff": return "font/woff";
+                case ".woff2": return "font/woff2";
+                default: return "application/octet-stream";
+            }
+        }
+
+        private static string BuildMissingModernFrontendHtml()
+        {
+            return @"<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Smart Nap</title></head><body style='margin:0;background:#050505;color:#f5f5f7;font-family:Segoe UI,system-ui,sans-serif;display:grid;place-items:center;height:100vh'><section style='max-width:520px;padding:24px'><h1 style='margin:0 0 8px'>Interface do Smart Nap indisponível</h1><p style='margin:0;color:#aeaeb2;line-height:1.5'>Os recursos do frontend moderno não foram incluídos nesta build. Reinstale uma versão oficial completa.</p></section></body></html>";
         }
 
         private sealed class WebDashboardState
@@ -14594,9 +15669,14 @@ internal static class SmartBackgroundNap
             public string Creator { get; set; }
             public string Language { get; set; }
             public string ThemeMode { get; set; }
+            public string WindowMaterialMode { get; set; }
+            public string EffectiveWindowMaterial { get; set; }
+            public bool WindowMaterialSupported { get; set; }
             public bool FirstRun { get; set; }
             public bool AutoMode { get; set; }
+            public bool AutoInstalled { get; set; }
             public bool Startup { get; set; }
+            public bool StartupInstalled { get; set; }
             public string SessionMode { get; set; }
             public string PowerPlanName { get; set; }
             public string PowerPlanGuid { get; set; }

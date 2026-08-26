@@ -1,0 +1,196 @@
+.mainStandalone {
+  min-width: 0;
+  min-height: 100vh;
+  padding: var(--content-gutter);
+  display: grid;
+  gap: var(--section-gap);
+  align-content: start;
+  background: var(--color-canvas);
+  color: var(--text-primary);
+}
+
+.page {
+  width: 100%;
+  max-width: 1920px;
+  margin-inline: auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+  /* Keep the entrance state before playback, then release transform entirely.
+     A retained transform would make fixed dialogs position against this page. */
+  animation: page-enter var(--motion-panel) var(--ease-enter) backwards;
+}
+
+.startup {
+  min-height: min(560px, calc(100vh - var(--shell-topbar-height) - 2 * var(--content-gutter)));
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--space-5);
+  padding: var(--space-6);
+}
+
+.startupSkeleton {
+  width: min(430px, 100%);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.startupSkeleton span {
+  height: 56px;
+  border-radius: var(--radius-lg);
+  background: var(--loading-track);
+  animation: skeleton-breathe 1.25s var(--ease-standard) infinite alternate;
+}
+
+.startupSkeleton span:nth-child(2) { animation-delay: 90ms; }
+.startupSkeleton span:nth-child(3) { animation-delay: 180ms; }
+.startupSkeleton span:nth-child(4) { animation-delay: 270ms; }
+
+.operationsGrid {
+  display: grid;
+  grid-template-columns: minmax(0, .88fr) minmax(0, 1.12fr);
+  gap: var(--section-gap);
+  align-items: start;
+}
+
+.intro {
+  position: relative;
+  overflow: visible;
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+  min-height: max-content;
+  padding: 10px 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.intro::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: min(70%, 900px);
+  pointer-events: none;
+  background: radial-gradient(circle at 8% 0%, rgb(var(--session-accent-rgb, 0 122 255) / .075), transparent 58%);
+}
+
+.intro > * {
+  position: relative;
+  z-index: 1;
+}
+
+:global([data-theme="dark"]) .intro::before {
+  background: radial-gradient(circle at 8% 0%, rgb(var(--session-accent-rgb, 10 132 255) / .105), transparent 60%);
+}
+
+.intro h2 {
+  margin: 0;
+  max-width: 920px;
+  color: var(--text-primary);
+  font-size: var(--font-display-medium);
+  font-weight: 900;
+  line-height: var(--line-tight);
+  letter-spacing: 0;
+  text-wrap: balance;
+}
+
+.intro p {
+  margin: 0;
+  max-width: 920px;
+  color: var(--text-secondary);
+  font-size: var(--font-body);
+  font-weight: 650;
+  line-height: var(--line-body);
+}
+
+.summaryGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.sectionTitle h3 {
+  margin: 0;
+  font-size: var(--font-title-large);
+  line-height: var(--line-title);
+}
+
+.sectionTitle p {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--font-body-small);
+  font-weight: 700;
+}
+
+.featureRow {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.actionsRow {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.footerNote {
+  color: var(--text-tertiary);
+  font-size: var(--font-caption);
+  font-weight: 700;
+}
+
+@media (max-width: 1200px) {
+  .operationsGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .mainStandalone {
+    padding: var(--space-3);
+  }
+
+  .intro {
+    padding: var(--space-3) 0 var(--space-4);
+  }
+
+  .intro h2 {
+    font-size: var(--font-title-large);
+  }
+
+  .summaryGrid,
+  .featureRow {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-height: 820px) and (min-width: 721px) {
+  .intro {
+    padding-top: 8px;
+    padding-bottom: 14px;
+  }
+}
+
+@keyframes page-enter {
+  from { opacity: 0; transform: translate3d(5px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes skeleton-breathe {
+  from { opacity: .52; }
+  to { opacity: 1; }
+}

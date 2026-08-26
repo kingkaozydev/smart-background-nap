@@ -1,3 +1,234 @@
+## 0.12.0 - 2026-08-26
+
+### Mica, Acrylic e transparência real
+- Substitui a simulação exclusivamente em CSS por uma camada nativa de materiais do Windows, com Mica e Acrylic via DWM no Windows 11, Acrylic compatível no Windows 10 e fallback sólido seguro em sistemas sem suporte.
+- Torna o host WPF e o fundo do WebView2 realmente transparentes, permitindo que o material do sistema atravesse o shell sem reduzir a legibilidade dos painéis de conteúdo.
+- Valida composição DWM, Alto Contraste, sessão remota e o retorno real de cada chamada nativa; qualquer incompatibilidade ou falha força Sólido no host e no frontend, sem deixar uma janela transparente ou ilegível.
+- Adiciona a escolha persistente Sistema, Mica, Acrílico ou Sólido ao seletor da topbar e à página Configurações, sincronizada entre backend e frontend.
+- Reequilibra canvas, sidebar, topbar, popovers e superfícies para materiais translúcidos em Light e Dark, mantendo contraste e evitando blur aplicado indiscriminadamente aos cards.
+
+### Novo menu da bandeja
+- Retira o `ContextMenuStrip` do caminho de produção e cria um flyout WPF compacto com Acrylic nativo, hierarquia plana, modos sem submenu, toggles claros e somente as ações relevantes fora da janela principal.
+- Corrige o fechamento ao clicar fora usando ativação real de janela e `Deactivated`; também fecha com Esc, ao abrir o launcher, ao executar uma ação e durante o encerramento.
+- Posiciona o flyout em pixels do monitor ativo, com ajuste para DPI e limites da área útil, evitando cortes junto à barra de tarefas ou em configurações com vários monitores.
+- Preserva Abrir, Otimizar agora, motor, seis modos, Zero Ping, Smart Learning, inicialização, atualizações e saída, com navegação por teclado e nomes acessíveis.
+
+### Topbar e arraste sem interceptação
+- Remove a antiga camada WPF transparente posicionada sobre o WebView, que ainda podia cobrir opções dos menus em janelas estreitas ou com escala de tela elevada.
+- Mantém idioma, aparência, inicialização, atualizações, motor e controles da janela inteiramente no hit-test do WebView; áreas fora das bordas de redimensionamento continuam sendo tratadas como conteúdo clicável.
+- Inicia o arraste somente depois de movimento real acima do limiar, preservando clique simples e impedindo que tocar no topo restaure uma janela maximizada.
+- Captura o ponteiro durante o gesto e libera a captura ao final, para o movimento continuar estável mesmo quando o cursor deixa a área visível da topbar.
+
+### Instalação e inicialização
+- Corrige a verificação pós-instalação para aceitar a inicialização moderna registrada no usuário atual, sem exigir que a antiga tarefa agendada do tray ainda exista.
+- Impede o falso erro de instalação que ocorria quando serviço, Session Agent, tarefa automática e inicialização já estavam configurados corretamente.
+
+### Validação
+- Atualiza o contrato automático para material solicitado, material efetivo e compatibilidade, além do comando de alteração persistida.
+- Substitui o guard do menu antigo por 41 verificações da janela WPF, foco, fechamento externo, comandos, posicionamento, Mica, Acrylic e fallback.
+- Adiciona um guard específico do topo e valida por clique real os alvos English e Claro, incluindo hit-test, interação e fechamento do popover.
+- Valida o flyout nativamente: Acrylic aceito pelo DWM, canto arredondado aplicado, captura de 336 x 581 e fechamento confirmado após perda de foco.
+- Executa uma matriz determinística de 12 cenários para Windows 10, Windows 11, build antigo e materiais indisponíveis; também aplica e captura Mica, Acrylic e Sólido em janelas WPF reais.
+- Valida contrato, TypeScript, contraste, empacotamento, build .NET sem avisos e 26 cenários visuais dedicados aos materiais Light e Dark.
+
+## 0.11.5 - 2026-08-24
+
+### Menus da topbar
+- Corrige a faixa invisível que interceptava opções alinhadas verticalmente nos seletores de idioma e aparência, incluindo `English` e `Claro`.
+- Renderiza os dois menus diretamente na raiz visual, com ancoragem fixa, reposicionamento em resize/scroll e hit-test independente da topbar e do conteúdo da página.
+- Delimita explicitamente menus, opções e gatilhos como áreas interativas que nunca iniciam o arraste da janela.
+
+### Arraste e validação
+- Restringe a camada nativa de arraste ao espaço real da marca, sem crescimento horizontal e sem avançar além da altura útil do topo.
+- Mantém o arraste pelo topo e a restauração da janela sem permitir que a camada WPF cubra controles ou popovers.
+- Adiciona regressão visual para confirmar que o elemento no centro de cada opção é o próprio botão clicável, nos temas Light e Dark.
+
+## 0.11.4 - 2026-08-24
+
+### Comportamento do tray
+- Corrige o menu do tray que podia permanecer aberto depois de um clique externo, devolvendo ao `ContextMenuStrip` o gerenciamento nativo de captura do mouse, perda de foco, tecla Esc e fechamento de submenus.
+- Move a atualização do estado para o `MouseDown` do clique direito, antes da abertura, e impede que a árvore inteira de itens seja descartada e reconstruída dentro do evento `Opening` da janela popup.
+- Substitui o cabeçalho baseado em `ToolStripControlHost` por um `ToolStripLabel` leve desenhado pelo renderer, eliminando um controle filho capaz de interferir na ativação da janela do menu.
+- Mantém `AutoSize` e `AutoClose` nativos em todos os níveis; remove o redimensionamento manual do HWND durante a abertura.
+- Substitui o recorte manual por `Region` pela preferência nativa de cantos arredondados do DWM, preservando o acabamento sem alterar a área de entrada ou o ciclo de foco.
+
+### Confiabilidade
+- Mantém todas as ações, temas, ícones, estados e acessibilidade introduzidos na 0.11.3, sem alterar motor, serviço, IPC ou políticas de otimização.
+- Amplia o guard do tray para 35 verificações, cobrindo AutoClose, AutoSize, atualização pré-abertura, header sem controle filho, cantos DWM e proibição dos mecanismos que causaram a regressão.
+
+## 0.11.3 - 2026-08-24
+
+### Menu do tray
+- Reconstrói o menu nativo do tray como uma extensão compacta do launcher, com cabeçalho de estado, telemetria resumida e hierarquia voltada às ações que o usuário realmente acessa fora da janela principal.
+- Mantém Abrir Smart Nap, Otimizar agora e Pausar/Retomar no primeiro nível; organiza modos, Zero Ping, Smart Learning, inicialização e atualizações em submenus claros, sem remover nenhuma função existente.
+- Substitui a lista permanentemente escura pelo mesmo contrato Light, Dark e Sistema do launcher, com superfícies neutras, tipografia Segoe UI Variable, ícones vetoriais desenhados em runtime, estados semânticos e contraste próprio por tema.
+- Aplica recorte externo arredondado, hover tonal, seleção ativa com check, detalhes alinhados e textos protegidos por ellipsis, preservando teclado, acessibilidade e comportamento nativo do menu.
+
+### Confiabilidade
+- Corrige o caminho do Registry usado para resolver o tema efetivo do Windows, impedindo que a opção Sistema caia indevidamente no tema escuro.
+- Descarta e libera os itens antigos a cada abertura antes de reconstruir o estado real, evitando acúmulo de fontes, imagens e handlers durante uso prolongado do tray.
+- Remove a margem de imagem implícita do WinForms e passa o alinhamento de ícones, cabeçalho e itens para o renderer do Smart Nap, mantendo largura determinística e respiros simétricos em todos os níveis.
+- Adiciona um guard obrigatório com 26 verificações para tema, hierarquia, alinhamento, acessibilidade e preservação de ações, bloqueando o retorno do caminho visual plain/navy no menu de produção.
+- Não altera motor, serviço, IPC, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets ou políticas de otimização.
+
+## 0.11.2 - 2026-08-24
+
+### Saúde do Smart Nap
+- Reconstrói a aba Sistema como uma visão de saúde orientada ao consumidor, com estado geral, Motor, Memória, Impacto do Smart Nap e Ajustes do sistema em linguagem clara.
+- Traduz e classifica a telemetria antes da renderização, impedindo que identificadores como `dashboard-active`, mensagens internas em inglês ou estados desconhecidos apareçam diretamente na interface.
+- Adapta o resumo aos estados reais de serviço indisponível, motor pausado, pressão crítica de memória, permissão insuficiente, recomendações disponíveis e operação saudável.
+- Exibe somente recomendações realmente compatíveis e aplicáveis, evitando contagens técnicas que não correspondam às opções oferecidas ao usuário.
+
+### Interface de produção
+- Remove da aba normal os atalhos de engenharia para log, pasta interna, configuração técnica e GitHub, além do bloco de relatórios usado para manutenção.
+- Preserva os contratos e comandos do backend para diagnóstico e suporte, sem expô-los como ações comuns para o consumidor.
+- Substitui o painel técnico fragmentado por linhas contínuas, divisores discretos e estados semânticos consistentes nos temas Light e Dark.
+- Mantém a adaptação por container em quatro, duas ou uma coluna, sem cortar textos ou criar scroll horizontal em painéis estreitos.
+
+### Validação
+- Adiciona guard de contrato para impedir o retorno de dados crus e atalhos internos à aba Sistema.
+- Amplia o guard visual para 23 cenários, incluindo Sistema em Light, Dark e largura compacta de 800 px.
+- Confirma contraste, ausência de clipping, ausência de sobreposição e inexistência de conteúdo interno na superfície de produção.
+- Não altera motor, serviço, IPC, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets ou lógica de otimização.
+
+## 0.11.1 - 2026-08-24
+
+### Presets e aproveitamento de espaço
+- Reestrutura o conteúdo do preset guiado para manter cabeçalho, lista rolável e ações em regiões independentes, impedindo que "Ajustes avançados" ou qualquer receita seja coberta pelo rodapé.
+- Integra as ações ao acabamento do modal sem a placa branca retangular, reduz a altura ociosa das opções e faz os seis ajustes recomendados caberem junto da revisão avançada em 1134x854.
+- Reorganiza a Dashboard larga para usar a largura disponível: aviso de proteção entra na primeira linha da sessão, resultados da atividade ficam lado a lado e os grupos do Estado do motor passam a dividir a área horizontal.
+- Equilibra as colunas operacionais por densidade real e limita apenas a prévia de eventos da Dashboard, eliminando o grande corredor vazio antes de "Modo do motor" sem esconder o histórico da tela de análise.
+- Remove a repetição de jogo e sessão dentro do Estado do motor; o resumo superior passa a concentrar o contexto da partida e o painel operacional volta a mostrar somente estado, métricas e ações do motor.
+
+### Telemetria e conteúdo
+- Corrige termos crus vindos do motor, traduzindo `Elevated` e normalizando `now` antes da apresentação em português.
+- Identifica corretamente o horário de heartbeat como "Pulso do motor", sem apresentá-lo como duração da sessão.
+- Mantém PID, contexto e confiança na tela completa de análise, mas remove esses detalhes técnicos do Log Register resumido da Dashboard.
+- Corrige o estado sem jogo para mostrar recursos preparados e reserva em espera, sem afirmar que uma sessão inexistente já possui recursos coordenados.
+- Corrige o botão "Iniciar com o Windows": topbar e Configurações passam a ler o mesmo estado real, sem confundir a tarefa do motor com a inicialização do launcher, e o cadastro principal usa a chave nativa do usuário sem depender de elevação.
+
+### Validação
+- Amplia o guard visual para 21 cenários, incluindo presets densos em Light e Dark a 1134x854 e estado ocioso da Dashboard a 1920x1080.
+- Bloqueia regressões de rodapé opaco, scroll evitável, opções sobrepostas, texto técnico vazando, telemetria inglesa em português e desperdício de altura na primeira dobra.
+- Preserva integralmente o motor, serviço, IPC, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost e aplicação de presets.
+
+## 0.11.0 - 2026-08-24
+
+### Interface responsiva
+- Recalibra o frontend oficial React + TypeScript + Vite para aproveitar melhor 1920x1080 sem superdimensionar títulos, espaços ou painéis, preservando também a leitura em 1366, 1024, 800 e 700 px.
+- Compacta shell, sidebar, topbar, introdução e Session Summary para trazer o conteúdo operacional para a primeira dobra, com dimensões estáveis e adaptação pela largura disponível.
+- Recompõe a Dashboard em uma hierarquia mais editorial, com resumo da sessão, recursos coordenados e métricas legíveis sem voltar ao excesso de cards aninhados.
+
+### Materiais, motion e estados
+- Refina Light e Dark com superfícies neutras, materiais elevados, sombras graduais e popovers ancorados, mantendo cor forte somente onde existe ação ou estado semântico.
+- Adiciona resposta física cancelável a botões, controle segmentado, switch e seleção compartilhada da sidebar, com compressão, deslocamento, alongamento e settle discretos.
+- Cria estados de carregamento reais para hidratação inicial, busca de atualização e aplicação de presets, sem falso estado operacional, salto de layout ou fechamento prematuro da janela.
+- Corrige a origem estrutural de modais deslocados em páginas longas, removendo o `transform` retido após a animação de rota e validando o posicionamento no viewport.
+
+### Texto e confiabilidade visual
+- Endurece a normalização de texto recebido do backend para reparar entidades HTML, caracteres invisíveis, mojibake histórico e horários ISO antes da renderização.
+- Padroniza a tipografia na família nativa Segoe UI Variable, com números tabulares e contraste reforçado para metadados, controles e estados desabilitados.
+- Expande a validação para 18 cenários Light/Dark, incluindo cinco larguras, primeira execução, idioma russo, loading inicial, popover de aparência, atualizador e preset em andamento.
+- Adiciona guards para UTF-8 estrito, entidades codificadas visíveis, contraste, clipping, overflow, sobreposição, densidade da primeira dobra, estabilidade da topbar, motion real e diálogos fora da janela.
+
+### Compatibilidade
+- Mantém o .NET 9 como host e core, o WebView2, o serviço, o IPC, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets e toda a lógica do motor sem alterações funcionais.
+- Mantém o frontend React/Vite como única interface incorporada ao executável, sem reativar ou depender do documento HTML legado.
+
+## 0.10.0 - 2026-08-24
+
+### Nova interface oficial
+- Substitui integralmente o documento HTML monolitico por uma interface React + TypeScript + Vite incorporada ao executavel e servida pelo WebView2, sem fallback para a interface legada.
+- Preserva o .NET 9, o servico do Windows, as APIs Win32, o IPC, o motor e todos os contratos operacionais; a modernizacao fica concentrada na camada visual.
+- Adiciona shell desktop, navegacao, topbar, controles de janela, Dashboard, sessao, atividade, gerenciador, biblioteca, presets, sistema, recomendacoes, configuracoes e atualizador na nova arquitetura.
+
+### Texto e idiomas
+- Corrige a origem dos simbolos e acentos quebrados com normalizacao UTF-8 recursiva para todo estado recebido do backend.
+- Repara o catalogo historico de traducoes e incorpora seis idiomas ao pacote moderno, incluindo validacao real de texto cirilico.
+- Adiciona selecao de idioma, primeiro uso e atualizacao do atributo de idioma da interface sem reconstruir a aplicacao.
+
+### Qualidade e seguranca visual
+- Gera automaticamente um contrato tipado com 287 campos e 45 acoes a partir do backend, impedindo divergencias silenciosas entre launcher e interface.
+- Adiciona guards obrigatorios para codificacao, paridade do contrato, TypeScript, contraste, pacote incorporado e renderizacao visual.
+- Valida 11 cenarios renderizados em Light e Dark, resolucoes de 1366 e 1920 px, Biblioteca, Sistema, Configuracoes, primeiro uso e idioma russo.
+- Verifica automaticamente overflow horizontal, botoes cortados, sobreposicao de sidebar, intersecoes no Log Register, clipping, contraste e sinais de mojibake.
+
+### Design System
+- Centraliza temas, tipografia, superficies, controles, motion e iconografia em componentes reutilizaveis e tokens semanticos.
+- Mantem a identidade visual limpa e contextual, com composicao editorial, menos cards aninhados e comportamento responsivo pela largura disponivel.
+
+## 0.9.52 - 2026-08-24
+
+### Corrigido
+- Corrige 174 sequencias de texto duplamente codificadas no launcher, restaurando acentos e mensagens em portugues vindas do motor, da telemetria, dos presets e dos diagnosticos.
+- Adiciona um guard de UTF-8 que bloqueia arquivos invalidos, caracteres de substituicao, bytes NUL e assinaturas comuns de mojibake antes da build.
+
+### Interface
+- Consolida Atividade do motor, Modo do motor e Gerenciador ao vivo em grupos visuais mais continuos, reduzindo retangulos aninhados e mantendo a leitura consistente nos temas claro e escuro.
+- Refina Biblioteca, presets e paineis de energia para reutilizarem a mesma hierarquia de superficies, divisores e estados do sistema visual atual.
+
+## 0.9.51 - 2026-08-24
+
+- Evolui a fundacao visual do launcher para uma hierarquia inspirada no macOS 27, mantendo materiais translucidos concentrados em navegacao e controles e superficies solidas no conteudo.
+- Reduz o excesso de cards aninhados na Dashboard ao transformar recursos, metricas e detalhes do motor em grupos continuos com divisores discretos.
+- Refina os cards de modo com raios concentricos, selecao tonal e contraste consistente nos temas claro e escuro.
+- Torna a verificacao visual mais deterministica ao aguardar a conclusao das transicoes de tema antes de medir contraste e geometria.
+- Valida 52 cenarios visuais, incluindo Dashboard, Modo, Gerenciador, Biblioteca, modais, temas e resolucoes diferentes.
+- Preserva integralmente motor, telemetrias, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, presets, servico e contratos WebView2/IPC.
+
+## 0.9.50 - 2026-08-24
+
+- Remove a superficie retangular de largura inteira que havia sido aplicada por engano atras da marca e dos controles da topbar.
+- Mantem logo, titulo e acoes diretamente sobre o canvas em Light e Dark, preservando as superficies individuais dos controles.
+- Corrige tambem o modo de transparencia reduzida para impedir que o retangulo reapareca por configuracao de acessibilidade do Windows.
+- Preserva a area de arraste, os controles de janela, o layout e todos os contratos do motor e do WebView2.
+
+## 0.9.49 - 2026-08-24
+
+- Consolida a autoridade visual Golden Gate 27 em uma unica camada semantica, removendo a pilha de patches visuais que fazia cores, bordas, brilhos e retangulos legados reaparecerem de forma imprevisivel.
+- Reconstroi o Modo do motor com cards arredondados independentes, altura natural, texto em fluxo normal, chips contidos e detalhes sem o grande fundo quadrado herdado.
+- Uniformiza o Gerenciador de aplicativos em Light e Dark, com opcoes sempre legiveis, indicador segmentado compartilhado e estados manual/automatico coerentes com o tema.
+- Limpa Atividade do motor e Log Register para que cada item tenha sua propria superficie, borda e altura, sem paineis retangulares por tras, texto escapando ou artefatos congelados de motion.
+- Refina shell, sidebar, topbar e controles de janela com materiais funcionais restritos a navegacao e menus, selecao unica no sidebar e botoes de janela no estilo traffic light sem interferir no arraste.
+- Alinha Biblioteca de jogos, toolbar, aviso Beta, cards, presets guiados, Atualizacoes e dialogo de energia ao mesmo contrato de superficies e contraste nos dois temas.
+- Adiciona fallback visual para capas indisponiveis e impede imagens quebradas visiveis na Biblioteca.
+- Expande a validacao visual para Dashboard, Modo, Gerenciador, Atividade, Log, Jogos, presets, energia e Atualizacoes em temas, resolucoes e escalas diferentes, incluindo contraste, clipping, sobreposicao e imagens quebradas.
+- Nao altera motor, CPU/RAM/I/O/EcoQoS, Zero Ping, ShaderBoost, deteccao de jogos, presets, IPC ou servico do Windows.
+
+## 0.9.48 - 2026-08-23
+
+- Refina o motion Golden Gate com press/release mais fisico nos controles e popovers nascendo da origem visual com elasticidade discreta.
+- Corrige a legibilidade dos controles segmentados do Gerenciador ao Vivo, evitando texto branco sobre selecao clara no tema claro.
+- Reorganiza o acabamento do Modo do motor com cards arredondados, chips menos duros e textos em fluxo normal, sem blocos retangulares herdados.
+- Remove o shimmer legado de botoes primarios para evitar brilho artificial e residuos visuais em temas claro/escuro.
+- Aplica lift sutil em cards e blocos interativos sem transformar conteudo em Liquid Glass, preservando legibilidade e hierarquia.
+## 0.9.47 - 2026-08-23
+
+- Refina a hierarquia Apple/Golden Gate: Liquid-like fica concentrado em controles e navegacao, enquanto cards e blocos usam material padrao mais limpo e legivel.
+- Suaviza os controles tonais no tema escuro para reduzir brilho artificial e sensacao de botao antigo.
+- Reforca o recorte dos cards da Biblioteca para impedir retangulos/gloss antigos fora do raio visual dos cards.
+## 0.9.46 - 2026-08-22
+
+- Corrige residuos visuais do motion no sidebar, impedindo que o highlight de clique vaze como pilula/quadrado fora do botao selecionado.
+- Endurece o tratamento do botao Otimizar agora para remover qualquer highlight/orbita legado preso na borda, mantendo apenas a superficie primaria estavel.
+- Remove pseudos decorativos antigos de blocos de conteudo da Dashboard e Biblioteca para evitar retangulos/gloss fantasmas sobre cards e paineis.
+## 0.9.45 - 2026-08-22
+
+- Corrige o indicador animado do sidebar para ficar centralizado no item ativo em Light/Dark, sem vazar para fora da barra lateral durante a animacao.
+- Remove o efeito conic bugado da borda do botao Otimizar agora e troca por um tratamento estavel de superficie/borda sem artefatos.
+
+## 0.9.44 - 2026-08-22
+
+- Refined the launcher with a stricter Apple-style material hierarchy: Liquid-like treatment stays on controls/navigation while cards and content blocks use clean, readable material surfaces.
+- Removed the old sweeping/gloss content artifacts that created visible rectangular patches behind cards, activity blocks, mode cards, and game-library surfaces.
+- Reworked topbar controls, macOS-style window dots, sidebar selection, game-library toolbar, update modal, activity analysis button, and segmented controls to respect Light/Dark themes consistently.
+- Added a subtle animated border treatment to `Otimizar agora` while honoring reduced-motion preferences and preserving the existing WebView2/backend contracts.
+## 0.9.43 - 2026-08-14
+- Refinou os controles funcionais do launcher para uma aparencia tonal mais limpa nos temas claro e escuro, removendo o brilho retangular legado que deixava botoes e filtros com cara antiga.
+- Corrigiu o segmented control do Gerenciador ao Vivo para manter contraste legivel nos dois temas e usar um indicador compartilhado em vez de botoes independentes.
+- Corrigiu o popover de Aparencia na Biblioteca de Jogos para ficar acima dos filtros/cards e nao ser coberto pela toolbar.
+- Neutralizou as cores antigas do modal de Atualizacoes, removendo blocos azulados e mantendo superficies consistentes com o tema atual.
+
 # Changelog
 
 ## 0.9.5 - 2026-08-10
@@ -378,4 +609,3 @@ Initial public release.
 - Added icon assets.
 - Added browser-only fallback mode.
 - Added manual, automatic, watch, status, restore, install, and uninstall commands.
-

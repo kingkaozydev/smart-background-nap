@@ -1,0 +1,56 @@
+.switch {
+  --switch-width: 46px;
+  --switch-height: 26px;
+  --switch-padding: 3px;
+  --knob-size: 20px;
+  appearance: none;
+  position: relative;
+  width: var(--switch-width);
+  height: var(--switch-height);
+  flex: 0 0 var(--switch-width);
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  background: var(--switch-off-bg);
+  cursor: pointer;
+  transition: background-color var(--motion-normal) var(--ease-standard), border-color var(--motion-normal) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.switch[data-checked="true"] {
+  border-color: transparent;
+  background: var(--accent-primary);
+}
+
+.switch:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.switch:disabled {
+  background: var(--switch-disabled-bg);
+  border-color: var(--border-subtle);
+  cursor: not-allowed;
+}
+
+.knob {
+  position: absolute;
+  left: var(--switch-padding);
+  top: var(--switch-padding);
+  width: var(--knob-size);
+  height: var(--knob-size);
+  border-radius: 999px;
+  background: var(--switch-knob-bg);
+  box-shadow: var(--switch-knob-shadow);
+  transform: translateX(0);
+  transform-origin: left center;
+  transition: transform 330ms var(--ease-spring), width 130ms var(--ease-standard);
+  will-change: transform, width;
+}
+
+.switch[data-checked="true"] .knob {
+  transform: translateX(20px);
+  transform-origin: right center;
+}
+
+.switch:active:not(:disabled) .knob { width: 25px; }
+.switch[data-checked="true"]:active:not(:disabled) .knob { transform: translateX(15px); }

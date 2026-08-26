@@ -1,0 +1,196 @@
+.topbar {
+  position: relative;
+  z-index: 40;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 9px 16px 8px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  background: var(--topbar-bg);
+  border-bottom: 1px solid var(--border-subtle);
+  box-shadow: 0 1px 0 rgb(255 255 255 / .025);
+  backdrop-filter: blur(20px) saturate(145%);
+  user-select: none;
+  touch-action: manipulation;
+  overflow: visible;
+}
+
+.brand {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.logo,
+.logoFallback {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  object-fit: contain;
+}
+
+.logoFallback {
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: var(--surface-warning-soft);
+  color: var(--brand-orange-text);
+  font-weight: 900;
+}
+
+.brand h1 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 18px;
+  line-height: var(--line-title);
+  letter-spacing: 0;
+}
+
+.brand p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: var(--line-caption);
+}
+
+.actions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  flex-wrap: wrap;
+  user-select: none;
+}
+
+.connecting {
+  min-height: 32px;
+  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  border: 1px solid var(--material-border);
+  border-radius: 9px;
+  background: var(--material-raised-bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 750;
+  box-shadow: var(--button-secondary-shadow);
+}
+
+.connecting svg { color: var(--accent-primary); animation: connecting-spin 820ms linear infinite; }
+
+.updateButton,
+.stateButton,
+.motorActive,
+.motorPaused {
+  appearance: none;
+  border: 1px solid var(--border-default);
+  border-radius: 9px;
+  min-height: 32px;
+  padding: 0 11px;
+  background: var(--topbar-control-bg);
+  color: var(--text-primary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1;
+  transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .06), var(--shadow-small);
+}
+
+.updateButton:hover,
+.stateButton:hover,
+.motorActive:hover,
+.motorPaused:hover {
+  background: var(--color-surface-hover);
+}
+
+.updateButton:active,
+.stateButton:active,
+.motorActive:active,
+.motorPaused:active {
+  transform: translateY(1px) scale(.99);
+}
+
+.stateButton {
+  color: var(--text-primary);
+}
+
+.stateIcon {
+  color: var(--success-text);
+}
+
+.motorActive {
+  background: var(--surface-success-soft);
+  border-color: color-mix(in srgb, var(--success) 28%, transparent);
+  color: var(--success-text);
+}
+
+.motorPaused {
+  background: var(--surface-warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+  color: var(--warning);
+}
+
+.updateButton:focus-visible,
+.stateButton:focus-visible,
+.motorActive:focus-visible,
+.motorPaused:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+@media (max-width: 860px) {
+  .brand p,
+  .connecting > span,
+  .updateButton span,
+  .stateButton span,
+  .motorActive span,
+  .motorPaused span {
+    display: none;
+  }
+
+  .updateButton,
+  .stateButton,
+  .motorActive,
+  .motorPaused {
+    width: 32px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 720px) {
+  .topbar {
+    grid-column: 1;
+    padding-inline: 12px;
+  }
+}
+
+@media (max-width: 1220px) {
+  .brand p,
+  .updateButton span,
+  .stateButton span {
+    display: none;
+  }
+
+  .updateButton,
+  .stateButton {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+
+@keyframes connecting-spin { to { transform: rotate(360deg); } }

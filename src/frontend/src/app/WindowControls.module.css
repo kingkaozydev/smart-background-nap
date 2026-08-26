@@ -1,0 +1,61 @@
+.controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 0 2px;
+}
+
+.controls button {
+  appearance: none;
+  position: relative;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  cursor: default;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / .13);
+  transition: filter var(--motion-fast) var(--ease-standard), transform 90ms var(--ease-standard);
+}
+
+.controls button:hover {
+  filter: saturate(1.08) brightness(.96);
+}
+
+.controls button:active {
+  transform: scale(.88);
+}
+
+.controls button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring), inset 0 0 0 1px rgb(0 0 0 / .13);
+}
+
+.controls svg {
+  width: 8px;
+  height: 8px;
+  stroke-width: 2.4;
+  color: rgb(20 20 20 / .78);
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.controls:hover svg,
+.controls button:focus-visible svg {
+  opacity: 1;
+}
+
+.close {
+  background: var(--window-close);
+}
+
+.minimize {
+  background: var(--window-minimize);
+}
+
+.maximize {
+  background: var(--window-maximize);
+}
