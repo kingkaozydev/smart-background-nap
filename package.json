@@ -1,9 +1,35 @@
 {
   "name": "smart-background-nap",
   "private": true,
-  "version": "0.4.9",
+  "version": "0.12.2",
   "type": "module",
   "scripts": {
-    "build": "node ./site/scripts/build-root-static.mjs"
+    "build": "node ./site/scripts/build-root-static.mjs",
+    "frontend:dev": "vite --config ./src/frontend/vite.config.ts",
+    "frontend:contract:generate": "node ./site/scripts/generate-frontend-contract.mjs",
+    "frontend:contract:check": "node ./site/scripts/generate-frontend-contract.mjs --check",
+    "frontend:build": "vite build --config ./src/frontend/vite.config.ts",
+    "frontend:typecheck": "tsc --project ./src/frontend/tsconfig.json --noEmit",
+    "frontend:contract": "node ./tests/frontend-contract.mjs",
+    "frontend:theme-guard": "node ./tests/frontend-theme-contrast.mjs",
+    "frontend:topbar-guard": "node ./tests/topbar-input-guard.mjs",
+    "frontend:visual-guard": "node ./tests/frontend-visual-guard.mjs",
+    "frontend:package-guard": "node ./tests/frontend-package-guard.mjs",
+    "frontend:guard": "npm run frontend:contract:check && npm run frontend:typecheck && npm run frontend:contract && npm run frontend:theme-guard && npm run frontend:topbar-guard",
+    "frontend:package": "npm run frontend:guard && npm run frontend:build && npm run frontend:package-guard && npm run frontend:visual-guard"
+  },
+  "dependencies": {
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.30.0",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "@vitejs/plugin-react": "^6.0.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.1"
   }
 }

@@ -67,10 +67,12 @@ Assert-Contains "Test-RealGameProcessCandidate" "Real game candidate classifier 
 Assert-Contains "Smart(Background)?Nap" "Smart Nap self-process exclusion is missing."
 Assert-Contains '$knownGameNames = New-Object' "Known game name set is missing."
 Assert-Contains "bf6" "BF6 executable alias is missing from game detection."
+Assert-Contains "Discovery-d" "The Finals/Discovery executable alias is missing from game detection."
 Assert-Contains "game-paths.user.json" "Saved game path fallback is missing."
 Assert-Contains "Resolve-UserGamePathForProcess" "Protected game path resolver is missing."
 Assert-Contains "Resolve-GameExecutablePath" "Generic game executable resolver is missing."
 Assert-Contains "Test-GenericGameProcessCandidate" "Generic game process classifier is missing."
+Assert-Contains 'if ($isFullscreen -and $UdpEndpoints -ge $networkUdpGuardMinEndpoints) { return $true }' "Zero Ping must accept pathless fullscreen foreground games with direct UDP endpoints."
 Assert-Contains "GenericGameDetection" "Generic game detection flag is missing."
 Assert-Contains "Get-CommonGameSearchRoots" "Common game install root search is missing."
 Assert-Contains "Get-ProcessGameRootHints" "Related process game root hints are missing."
@@ -80,6 +82,8 @@ Assert-Contains "EALocalHostSvc" "EA launcher local host service must be classif
 Assert-Contains '"\Electronic Arts\"' "Broad Electronic Arts game path fragment filter is missing."
 Assert-Contains "Get-StreamingContext" "Streaming context telemetry is missing."
 Assert-Contains "Get-GpuOptimizationContext" "GPU optimization context is missing."
+Assert-Contains "GameVramPriorityMode" "Game VRAM priority mode config is missing."
+Assert-Contains "Test-GameVramPriorityCandidate" "Game VRAM priority candidate guard is missing."
 Assert-Contains "Test-StreamingSafeLaneActive" "Streaming safe lane switch is missing."
 Assert-Contains "Write-EngineDiagnostic" "Structured engine diagnostics are missing."
 Assert-Contains "Rotate-LogFile" "Diagnostic log rotation is missing."
@@ -120,6 +124,31 @@ foreach ($needle in @("anchorLooksLikeGame", "Test-RealGameProcessCandidate", "G
         throw "Zero Ping context is missing $needle."
     }
 }
+$openGameBlock = Get-FunctionBlock "Find-OpenGameForUdpGuard"
+foreach ($needle in @("direct-udp", "multiplayer-udp", "Get-RelatedUdpEndpointSummary", "Get-BestRelatedUdpGameProcess", "root-canonical-game-anchor")) {
+    if ($openGameBlock -notlike "*$needle*") {
+        throw "Zero Ping open-game lock is missing multiplayer network evidence: $needle."
+    }
+}
+foreach ($forbidden in @("Get-LauncherUdpEndpointSummary", "Get-AssistiveUdpEndpointSummaryForGame")) {
+    if ($openGameBlock -like "*$forbidden*") {
+        throw "Zero Ping must not arm from global launcher UDP evidence; require game or related-session UDP: $forbidden"
+    }
+}
+
+$udpProtectedBlock = Get-FunctionBlock "Test-UdpProtectedProcess"
+foreach ($needle in @("GameRoot", "Get-GameSessionRootFromPath", "Test-SameGameSessionRoot")) {
+    if ($udpProtectedBlock -notlike "*$needle*") {
+        throw "Zero Ping local protection must cover same-root game processes: $needle"
+    }
+}
+
+$gameProfileKeyBlock = Get-FunctionBlock "Get-GameProfileKey"
+foreach ($needle in @("Get-GameSessionRootFromPath", '"root:"')) {
+    if ($gameProfileKeyBlock -notlike "*$needle*") {
+        throw "Per-game profiles must use the game session root before executable path identity: $needle"
+    }
+}
 
 $intentBlock = Get-FunctionBlock "Get-IntentContext"
 foreach ($needle in @("fgLooksLikeGame", "Test-RealGameProcessCandidate", "Resolve-GameExecutablePath", "udp-game-background")) {
@@ -137,24 +166,53 @@ if ($assistiveBlock -like "*Test-NeverGameProcess*") {
 }
 
 $rowsBlock = Get-FunctionBlock "Get-BackgroundProcessRows"
-foreach ($needle in @("currentStreamingContext", "currentGpuOptimization", "Get-StreamingContext", "Get-GpuOptimizationContext", "StreamingProfile", "GpuOptimizationStatus")) {
+foreach ($needle in @("currentStreamingContext", "currentGpuOptimization", "Get-StreamingContext", "Get-GpuOptimizationContext", "StreamingProfile", "GpuOptimizationStatus", "GameSessionRoot")) {
     if ($rowsBlock -notlike "*$needle*") {
         throw "Background process rows are missing $needle."
     }
 }
 
 $weightBlock = Get-FunctionBlock "Get-CandidateWeight"
-foreach ($needle in @("Test-StreamingSafeLaneActive", "GpuOptimizationActive", "LauncherHelper")) {
+foreach ($needle in @("Test-StreamingSafeLaneActive", "GpuOptimizationActive", "LauncherHelper", "Test-MultiplayerGameSessionActive")) {
     if ($weightBlock -notlike "*$needle*") {
         throw "Candidate weighting is missing $needle."
     }
 }
 
+$gameVramActiveBlock = Get-FunctionBlock "Test-GameVramPriorityActive"
+if ($gameVramActiveBlock -notlike '*Status -eq "GameVramPriority"*') {
+    throw "Game VRAM priority must only arm on its own preventive status."
+}
+foreach ($unsafeStatus in @("VRAMPressureGuard", "CpuBoundAssist", "GameWorkloadProtected")) {
+    if ($gameVramActiveBlock -like "*$unsafeStatus*") {
+        throw "Game VRAM priority active guard must not inherit $unsafeStatus."
+    }
+}
+
 $policyBlock = Get-FunctionBlock "Get-NapPolicy"
-foreach ($needle in @("Test-StreamingSafeLaneActive", "gpu-workload-helper-containment", "vram-action-helper-containment", "gpu-action")) {
+foreach ($needle in @("Test-StreamingSafeLaneActive", "gpu-workload-helper-containment", "vram-action-helper-containment", "game-vram-priority-helper", "gpu-vram", "gpu-action", "Test-MultiplayerGameSessionActive")) {
     if ($policyBlock -notlike "*$needle*") {
         throw "Nap policy is missing $needle."
     }
+}
+if ($policyBlock -like '*"vram-action-helper-containment", "game-vram-priority-helper"*') {
+    throw "Preventive Game VRAM priority must not be promoted to Deep nap policy."
+}
+$gameVramPolicyIndex = $policyBlock.IndexOf("game-vram-priority-helper", [StringComparison]::Ordinal)
+$launcherHelperPolicyIndex = $policyBlock.IndexOf('$Row.Role -eq "LauncherHelper"', [StringComparison]::Ordinal)
+if ($gameVramPolicyIndex -lt 0 -or $launcherHelperPolicyIndex -lt 0 -or $gameVramPolicyIndex -gt $launcherHelperPolicyIndex) {
+    throw "Game VRAM priority must win before generic launcher-helper containment."
+}
+
+$gameVramCandidateBlock = Get-FunctionBlock "Test-GameVramPriorityCandidate"
+foreach ($needle in @("UdpGameProtected", "GuardReason", "SwitchFastWake", "AppPolicy -eq `"Protect`"", "Role -notin", "GameSessionRoot", "GameRoot", "GpuDedicatedMB -le 0.0", "GpuDedicatedMB", "GpuPercent", "WorkingSetMB -ge 128.0")) {
+    if ($gameVramCandidateBlock -notlike "*$needle*") {
+        throw "Game VRAM priority candidate guard is missing $needle."
+    }
+}
+$gameVramAffinityBlock = Get-FunctionBlock "Test-GameVramPriorityAffinityCandidate"
+if ($gameVramAffinityBlock -notlike '*return $false*' -or $gameVramAffinityBlock -like '*Test-GameVramPriorityCandidate*') {
+    throw "Preventive Game VRAM priority must not apply CPU affinity."
 }
 
 $healthBlock = Get-FunctionBlock "Write-EngineHealthState"
@@ -165,7 +223,7 @@ foreach ($needle in @("StreamGuard", "GpuOptimization", "LastPassValid", "Write-
 }
 
 $snapshotBlock = Get-FunctionBlock "New-StateSnapshot"
-foreach ($needle in @("rollbackStatePath", "UdpGameProtected", "GpuHelperPressure", "CpuBoundAssist", "ForegroundTreeProtected")) {
+foreach ($needle in @("rollbackStatePath", "UdpGameProtected", "GpuHelperPressure", "CpuBoundAssist", "ForegroundTreeProtected", "GameSessionRoot")) {
     if ($snapshotBlock -notlike "*$needle*") {
         throw "Rollback snapshot is missing $needle."
     }

@@ -35,10 +35,13 @@
   <ItemGroup>
     <Compile Include="src\AssemblyInfo.cs" />
     <Compile Include="src\SmartBackgroundNap.cs" />
+    <Compile Include="src\WindowMaterials.cs" />
+    <Compile Include="src\TrayFlyout.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.*" />
+    <PackageReference Include="System.Management" Version="9.*" />
     <PackageReference Include="System.IO.Pipes.AccessControl" Version="5.*" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="9.*" />
   </ItemGroup>
@@ -50,7 +53,9 @@
     <EmbeddedResource Include="src\runtime\manage-background-nap-tray.ps1" LogicalName="SmartBackgroundNap.Resources.manage_background_nap_tray_ps1" />
     <EmbeddedResource Include="src\runtime\smart-background-nap-tray.ps1" LogicalName="SmartBackgroundNap.Resources.smart_background_nap_tray_ps1" />
     <EmbeddedResource Include="src\runtime\game-session.config.json" LogicalName="SmartBackgroundNap.Resources.game_session_config_json" />
-    <EmbeddedResource Include="src\launcher\dashboard.html" LogicalName="SmartBackgroundNap.Resources.dashboard_html" />
+    <EmbeddedResource Include="build\frontend\**\*.*">
+      <LogicalName>SmartBackgroundNap.UI/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="README.md" LogicalName="SmartBackgroundNap.Resources.readme_md" />
     <EmbeddedResource Include="docs\SECURITY_MODEL.md" LogicalName="SmartBackgroundNap.Resources.security_model_md" />
     <EmbeddedResource Include="docs\images\smart-nap-showcase.png" LogicalName="SmartBackgroundNap.Resources.readme_showcase_png" />
@@ -67,4 +72,8 @@
     <EmbeddedResource Include="assets\games\valorant-cover-600x900.jpg" LogicalName="SmartBackgroundNap.Resources.game_valorant_cover_jpg" />
     <EmbeddedResource Include="assets\power\smart-nap-hone-base.pow" LogicalName="SmartBackgroundNap.Resources.power_hone_base_pow" />
   </ItemGroup>
+
+  <Target Name="EnsureModernFrontend" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('build\frontend\index.html')" Text="Smart Nap frontend build is missing. Run npm run frontend:package before dotnet publish." />
+  </Target>
 </Project>

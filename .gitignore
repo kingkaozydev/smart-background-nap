@@ -1,4 +1,11 @@
 outputs/
+node_modules/
+build/frontend/
+build/publish-*/
+build/publish-current/
+build/review-screenshots/
+build/visual-check-*/
+build/theme-audit-report.txt
 bin/
 obj/
 .dotnet-sdk/
@@ -14,5 +21,9 @@ obj/
 *.suo
 *.zip
 *.7z
+SmartBackgroundNap.exe.backup-*
+SmartBackgroundNap.exe.bak-*
+SmartBackgroundNap.exe.buggy-*
+src/launcher/react-dashboard.generated.html
 Thumbs.db
 desktop.ini

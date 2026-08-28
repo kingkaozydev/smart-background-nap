@@ -40,6 +40,7 @@ if (-not $nap -or -not $nap.Enabled) {
 $smart = $config.SmartMode
 $shaderBoost = $config.ShaderBoost
 
+$script:readOnlyPassActive = ($Action -eq "Status" -or [bool]$Preview)
 if (-not $LogPath) {
     $workspace = $PSScriptRoot
     $outDir = Join-Path $workspace "outputs"
@@ -51,7 +52,9 @@ if (-not $LogPath) {
         $LogPath = Join-Path $outDir (Split-Path -Leaf $LogPath)
     }
 }
-New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+if ($Action -ne "Status") {
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+}
 $protectStatePath = Join-Path $outDir "background-nap-protect-latest.json"
 $burstStatePath = Join-Path $outDir "background-nap-burst-latest.json"
 $trimStatePath = Join-Path $outDir "background-nap-trim-latest.json"
@@ -80,6 +83,11 @@ $engineHealthStatePath = Join-Path $outDir "background-nap-engine-health-latest.
 $rollbackAuditStatePath = Join-Path $outDir "background-nap-rollback-audit-latest.json"
 $rollbackStatePath = Join-Path $outDir "background-nap-rollback-state-latest.json"
 $diagnosticLogPath = Join-Path $outDir "background-nap-diagnostics.log"
+$enginePassLockPath = Join-Path $outDir "background-nap-engine-pass"
+$operationalLogMaxBytes = 8MB
+$operationalLogArchiveCount = 3
+$script:atomicCleanupTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:previewOutputWriteActive = $false
 
 $priorityClass = [string]$nap.PriorityClass
 $targetPriorityClass = [System.Enum]::Parse([System.Diagnostics.ProcessPriorityClass], $priorityClass, $true)
@@ -185,6 +193,12 @@ $vramActionGpuPercent = 0.8
 $vramActionCpuAffinityPercent = 28
 $vramActionMaxCpuPercent = 8.0
 $vramActionMaxAffinityTargets = 4
+$gameVramPriorityMode = $true
+$gameVramPriorityDedicatedMemoryMB = 128.0
+$gameVramPriorityGpuPercent = 0.5
+$gameVramPriorityCpuAffinityPercent = 0
+$gameVramPriorityMaxCpuPercent = 10.0
+$gameVramPriorityMaxAffinityTargets = 0
 $cpuBoundAssist = $true
 $cpuBoundGameCpuPercent = 6.0
 $cpuBoundBackgroundBoost = 1.35
@@ -237,7 +251,7 @@ $deepNapIoPriorityName = "VeryLow"
 $realtimeFriendlyDefaults = @("Discord", "Spotify", "WhatsApp", "Telegram", "Slack", "Teams", "steam")
 $realtimeFriendlyConfigured = $null
 $knownLauncherDefaults = @("steam", "steamwebhelper", "EpicGamesLauncher", "EpicWebHelper", "Battle.net", "EADesktop", "EABackgroundService", "EACefSubProcess", "EALocalHostSvc", "EALauncher", "EASteamLauncher", "EAConnect", "EAAntiCheat.GameService", "EAAntiCheat.GameServiceLauncher", "RiotClientServices", "RiotClientUx", "UbisoftConnect", "upc", "GalaxyClient", "GOG Galaxy", "XboxPcApp")
-$knownGameNameDefaults = @("FC26", "FC25", "FC24", "FIFA24", "FIFA23", "FIFA22", "bf6", "Battlefield6", "Battlefield", "bf2042", "bfv", "bf1", "bf4", "cs2", "csgo", "VALORANT-Win64-Shipping", "VALORANT", "FortniteClient-Win64-Shipping", "RocketLeague", "r5apex", "League of Legends", "RainbowSix", "RainbowSix_Vulkan", "cod", "ModernWarfare", "Warzone")
+$knownGameNameDefaults = @("FC26", "FC25", "FC24", "FIFA24", "FIFA23", "FIFA22", "bf6", "Battlefield6", "Battlefield", "bf2042", "bfv", "bf1", "bf4", "cs2", "csgo", "VALORANT-Win64-Shipping", "VALORANT", "FortniteClient-Win64-Shipping", "RocketLeague", "r5apex", "League of Legends", "RainbowSix", "RainbowSix_Vulkan", "cod", "ModernWarfare", "Warzone", "Discovery", "Discovery-d", "TheFinals", "The Finals")
 $knownCommunicationDefaults = @("Discord", "Teams", "Slack", "Zoom", "Telegram", "WhatsApp")
 $knownMediaDefaults = @("Spotify", "vlc", "mpv", "Lightshot", "ShareX", "Greenshot", "SnippingTool", "ScreenClippingHost", "GameBar", "GameBarFTServer", "XboxGameBar", "NVIDIA Share")
 $knownStreamingDefaults = @("obs64", "obs32", "Streamlabs Desktop", "Streamlabs", "TikTok LIVE Studio", "TikTokLiveStudio", "TikTokStudio", "PRISMLiveStudio", "XSplit.Core", "XSplitBroadcaster", "vMix64", "vMix", "TwitchStudio", "NVIDIA Broadcast", "ElgatoCameraHub")
@@ -245,7 +259,7 @@ $knownProfessionalDefaults = @("Photoshop", "Illustrator", "AfterFX", "Adobe Pre
 $knownDevelopmentDefaults = @("devenv", "Code", "Code - Insiders", "cursor", "windsurf", "rider64", "idea64", "pycharm64", "webstorm64", "clion64", "datagrip64", "goland64", "phpstorm64", "rustrover64", "sublime_text", "notepad++", "zed", "codex")
 $streamerBrowserHelperNameDefaults = @("obs-browser-page", "CefSharp.BrowserSubprocess", "QtWebEngineProcess", "msedgewebview2", "chrome", "msedge", "brave", "firefox")
 $streamerBrowserHelperPathDefaults = @("\obs-studio\", "\Streamlabs\", "\TikTok LIVE Studio\", "\TikTokLiveStudio\", "\TikTokStudio\", "\PRISMLiveStudio\", "\Twitch Studio\", "\XSplit\", "\vMix\")
-$knownGamePathDefaults = @("\steamapps\common\", "\XboxGames\", "\Epic Games\", "\Riot Games\", "\Battle.net\", "\GOG Galaxy\Games\", "\EA Games\", "\Electronic Arts\Games\", "\Electronic Arts\Battlefield", "\Electronic Arts\Apex", "\Electronic Arts\The Sims", "\Electronic Arts\FC", "\Electronic Arts\EA SPORTS FC", "\Battlefield 6\", "\Battlefield6\", "\EA SPORTS FC 26\")
+$knownGamePathDefaults = @("\steamapps\common\", "\XboxGames\", "\Epic Games\", "\Riot Games\", "\Battle.net\", "\GOG Galaxy\Games\", "\EA Games\", "\Electronic Arts\Games\", "\Electronic Arts\Battlefield", "\Electronic Arts\Apex", "\Electronic Arts\The Sims", "\Electronic Arts\FC", "\Electronic Arts\EA SPORTS FC", "\Battlefield 6\", "\Battlefield6\", "\EA SPORTS FC 26\", "\THE FINALS\", "\The Finals\", "\Discovery\")
 $neverGameProcessDefaults = @("explorer", "SmartBackgroundNap", "SmartBackgroundNapTray", "background-nap", "manage-background-nap-tray", "ApplicationFrameHost", "ShellExperienceHost", "StartMenuExperienceHost", "SearchHost", "SearchApp", "SearchIndexer", "RuntimeBroker", "TextInputHost", "ctfmon", "sihost", "taskhostw", "dwm", "SystemSettings", "SecurityHealthSystray", "chrome", "msedge", "firefox", "zen", "brave", "opera", "vivaldi", "librewolf", "waterfox", "floorp", "arc", "tor", "msedgewebview2", "Lightshot", "ShareX", "Greenshot", "SnippingTool", "ScreenClippingHost", "GameBar", "GameBarFTServer", "XboxGameBar", "NVIDIA Share", "Code", "codex", "powershell", "pwsh", "cmd", "conhost", "notepad", "taskmgr")
 $knownLauncherConfigured = $null
 $knownCommunicationConfigured = $null
@@ -349,6 +363,12 @@ if ($smart) {
     if ($smart.PSObject.Properties.Name -contains "VramActionCpuAffinityPercent") { $vramActionCpuAffinityPercent = [int]$smart.VramActionCpuAffinityPercent }
     if ($smart.PSObject.Properties.Name -contains "VramActionMaxCpuPercent") { $vramActionMaxCpuPercent = [double]$smart.VramActionMaxCpuPercent }
     if ($smart.PSObject.Properties.Name -contains "VramActionMaxAffinityTargets") { $vramActionMaxAffinityTargets = [int]$smart.VramActionMaxAffinityTargets }
+    if ($smart.PSObject.Properties.Name -contains "GameVramPriorityMode") { $gameVramPriorityMode = [bool]$smart.GameVramPriorityMode }
+    if ($smart.PSObject.Properties.Name -contains "GameVramPriorityDedicatedMemoryMB") { $gameVramPriorityDedicatedMemoryMB = [double]$smart.GameVramPriorityDedicatedMemoryMB }
+    if ($smart.PSObject.Properties.Name -contains "GameVramPriorityGpuPercent") { $gameVramPriorityGpuPercent = [double]$smart.GameVramPriorityGpuPercent }
+    if ($smart.PSObject.Properties.Name -contains "GameVramPriorityCpuAffinityPercent") { $gameVramPriorityCpuAffinityPercent = [int]$smart.GameVramPriorityCpuAffinityPercent }
+    if ($smart.PSObject.Properties.Name -contains "GameVramPriorityMaxCpuPercent") { $gameVramPriorityMaxCpuPercent = [double]$smart.GameVramPriorityMaxCpuPercent }
+    if ($smart.PSObject.Properties.Name -contains "GameVramPriorityMaxAffinityTargets") { $gameVramPriorityMaxAffinityTargets = [int]$smart.GameVramPriorityMaxAffinityTargets }
     if ($smart.PSObject.Properties.Name -contains "CpuBoundAssist") { $cpuBoundAssist = [bool]$smart.CpuBoundAssist }
     if ($smart.PSObject.Properties.Name -contains "CpuBoundGameCpuPercent") { $cpuBoundGameCpuPercent = [double]$smart.CpuBoundGameCpuPercent }
     if ($smart.PSObject.Properties.Name -contains "CpuBoundBackgroundBoost") { $cpuBoundBackgroundBoost = [double]$smart.CpuBoundBackgroundBoost }
@@ -1359,21 +1379,165 @@ function Get-TrimIdentityKey {
     return ("pidname:" + $Process.Id.ToString() + ":" + $Process.ProcessName.ToLowerInvariant())
 }
 
+function Read-Utf8TextShared {
+    param([string]$Path)
+
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
+        return $reader.ReadToEnd()
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Enter-ExclusiveFileLock {
+    param(
+        [string]$TargetPath,
+        [int]$TimeoutMs = 5000
+    )
+
+    $lockPath = $TargetPath + ".lock"
+    $directory = [System.IO.Path]::GetDirectoryName($lockPath)
+    if (-not [string]::IsNullOrWhiteSpace($directory)) {
+        [System.IO.Directory]::CreateDirectory($directory) | Out-Null
+    }
+
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            return New-Object System.IO.FileStream(
+                $lockPath,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None,
+                1,
+                [System.IO.FileOptions]::DeleteOnClose
+            )
+        } catch [System.IO.IOException] {
+        } catch [System.UnauthorizedAccessException] {
+        }
+        Start-Sleep -Milliseconds 40
+    } while ($timer.ElapsedMilliseconds -lt [math]::Max(1, $TimeoutMs))
+
+    throw "Timed out waiting for the Smart Nap file lock: $TargetPath"
+}
+
+function Move-PreparedFileAtomically {
+    param(
+        [string]$PreparedPath,
+        [string]$TargetPath,
+        [string]$ReplaceBackupPath
+    )
+
+    $lastError = $null
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        try {
+            if ([System.IO.File]::Exists($ReplaceBackupPath)) { [System.IO.File]::Delete($ReplaceBackupPath) }
+            if ([System.IO.File]::Exists($TargetPath)) {
+                [System.IO.File]::Replace($PreparedPath, $TargetPath, $ReplaceBackupPath, $true)
+            } else {
+                [System.IO.File]::Move($PreparedPath, $TargetPath)
+            }
+            return
+        } catch [System.IO.IOException] {
+            $lastError = $_.Exception
+        } catch [System.UnauthorizedAccessException] {
+            $lastError = $_.Exception
+        }
+
+        if (-not [System.IO.File]::Exists($PreparedPath) -and [System.IO.File]::Exists($TargetPath)) { return }
+        Start-Sleep -Milliseconds (40 * ($attempt + 1))
+    }
+
+    if ($lastError) { throw $lastError }
+    throw "Could not atomically replace Smart Nap state: $TargetPath"
+}
+
+function Write-AtomicUtf8Text {
+    param(
+        [string]$Path,
+        [string]$Text
+    )
+
+    $isPreviewOutput = $script:previewOutputWriteActive -and
+        -not [string]::IsNullOrWhiteSpace([string]$previewPath) -and
+        [string]::Equals([string]$Path, [string]$previewPath, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($script:readOnlyPassActive -and -not $isPreviewOutput) { return }
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [string]::IsNullOrWhiteSpace($directory)) {
+        [System.IO.Directory]::CreateDirectory($directory) | Out-Null
+    }
+
+    $tempPath = $Path + ".tmp-" + [Guid]::NewGuid().ToString("N")
+    $replaceBackupPath = $Path + ".replace-" + [Guid]::NewGuid().ToString("N")
+    $writeLock = $null
+    $stream = $null
+    try {
+        $writeLock = Enter-ExclusiveFileLock -TargetPath $Path -TimeoutMs 5000
+        if ($script:atomicCleanupTargets.Add($Path)) {
+            $directoryPath = [System.IO.Path]::GetDirectoryName($Path)
+            $fileName = [System.IO.Path]::GetFileName($Path)
+            $cutoffUtc = (Get-Date).ToUniversalTime().AddMinutes(-30)
+            if (-not [string]::IsNullOrWhiteSpace($directoryPath) -and [System.IO.Directory]::Exists($directoryPath)) {
+                foreach ($pattern in @($fileName + ".tmp-*", $fileName + ".replace-*")) {
+                    foreach ($artifact in @([System.IO.Directory]::EnumerateFiles($directoryPath, $pattern, [System.IO.SearchOption]::TopDirectoryOnly))) {
+                        try {
+                            if ([System.IO.File]::GetLastWriteTimeUtc($artifact) -lt $cutoffUtc) { [System.IO.File]::Delete($artifact) }
+                        } catch { }
+                    }
+                }
+            }
+        }
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        $payload = $encoding.GetBytes([string]$Text)
+        $stream = New-Object System.IO.FileStream(
+            $tempPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read,
+            65536,
+            [System.IO.FileOptions]::WriteThrough
+        )
+        if ($payload.Length -gt 0) { $stream.Write($payload, 0, $payload.Length) }
+        $stream.Flush($true)
+        $stream.Dispose()
+        $stream = $null
+        Move-PreparedFileAtomically -PreparedPath $tempPath -TargetPath $Path -ReplaceBackupPath $replaceBackupPath
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        if ($writeLock) { $writeLock.Dispose() }
+        try { if ([System.IO.File]::Exists($tempPath)) { [System.IO.File]::Delete($tempPath) } } catch { }
+        try { if ([System.IO.File]::Exists($replaceBackupPath)) { [System.IO.File]::Delete($replaceBackupPath) } } catch { }
+    }
+}
+
+function Read-StateObject {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $json = Read-Utf8TextShared -Path $Path
+        if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+        return ($json | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
 function Read-StateArray {
     param([string]$Path)
 
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return @()
-    }
-
-    try {
-        $data = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-        if ($data -and $data.Items) {
-            return @($data.Items)
-        }
-    } catch {
-    }
-
+    $data = Read-StateObject -Path $Path
+    if ($data -and $data.Items) { return @($data.Items) }
     return @()
 }
 
@@ -1383,11 +1547,10 @@ function Write-StateArray {
         [array]$Items
     )
 
-    $state = [pscustomobject]@{
+    Write-StateObject -Path $Path -Depth 6 -Value ([pscustomobject]@{
         Timestamp = (Get-Date).ToString("o")
         Items = @($Items)
-    }
-    $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8
+    })
 }
 
 function Write-StateObject {
@@ -1397,7 +1560,118 @@ function Write-StateObject {
         [int]$Depth = 7
     )
 
-    $Value | ConvertTo-Json -Depth $Depth | Set-Content -LiteralPath $Path -Encoding UTF8
+    $isPreviewOutput = $script:previewOutputWriteActive -and
+        -not [string]::IsNullOrWhiteSpace([string]$previewPath) -and
+        [string]::Equals([string]$Path, [string]$previewPath, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($script:readOnlyPassActive -and -not $isPreviewOutput) { return }
+    $json = $Value | ConvertTo-Json -Depth $Depth
+    Write-AtomicUtf8Text -Path $Path -Text ($json + [Environment]::NewLine)
+}
+
+function Limit-OperationalLogFileUnderLock {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.File]::Exists($Path)) { return }
+    $source = $null
+    $target = $null
+    $tempPath = $Path + ".tmp-" + [System.Diagnostics.Process]::GetCurrentProcess().Id + "-" + [guid]::NewGuid().ToString("N")
+    try {
+        $info = New-Object System.IO.FileInfo($Path)
+        if ($info.Length -le $operationalLogMaxBytes) { return }
+
+        $source = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $bytesToRead = [int][math]::Min([int64]$source.Length, [int64]$operationalLogMaxBytes)
+        $offset = [math]::Max([int64]0, [int64]$source.Length - $bytesToRead)
+        [void]$source.Seek($offset, [System.IO.SeekOrigin]::Begin)
+        $buffer = New-Object byte[] $bytesToRead
+        $read = 0
+        while ($read -lt $buffer.Length) {
+            $chunk = $source.Read($buffer, $read, $buffer.Length - $read)
+            if ($chunk -le 0) { break }
+            $read += $chunk
+        }
+        $source.Dispose()
+        $source = $null
+
+        $start = 0
+        if ($offset -gt 0) {
+            while ($start -lt $read -and $buffer[$start] -ne 10) { $start++ }
+            if ($start -lt $read) { $start++ } else { $start = 0 }
+        }
+
+        $target = New-Object System.IO.FileStream(
+            $tempPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read,
+            65536,
+            [System.IO.FileOptions]::WriteThrough
+        )
+        $count = [math]::Max(0, $read - $start)
+        if ($count -gt 0) { $target.Write($buffer, $start, $count) }
+        $target.Flush($true)
+        $target.Dispose()
+        $target = $null
+
+        [System.IO.File]::Delete($Path)
+        [System.IO.File]::Move($tempPath, $Path)
+    } catch {
+    } finally {
+        if ($source) { $source.Dispose() }
+        if ($target) { $target.Dispose() }
+        try { if ([System.IO.File]::Exists($tempPath)) { [System.IO.File]::Delete($tempPath) } } catch { }
+    }
+}
+
+function Rotate-OperationalLogUnderLock {
+    if (-not [System.IO.File]::Exists($LogPath)) { return }
+    try {
+        for ($archive = 1; $archive -le $operationalLogArchiveCount; $archive++) {
+            Limit-OperationalLogFileUnderLock -Path ($LogPath + "." + $archive)
+        }
+        if ((New-Object System.IO.FileInfo($LogPath)).Length -lt $operationalLogMaxBytes) { return }
+        for ($index = $operationalLogArchiveCount; $index -ge 1; $index--) {
+            $source = if ($index -eq 1) { $LogPath } else { $LogPath + "." + ($index - 1) }
+            $destination = $LogPath + "." + $index
+            if ([System.IO.File]::Exists($destination)) { [System.IO.File]::Delete($destination) }
+            if ([System.IO.File]::Exists($source)) { [System.IO.File]::Move($source, $destination) }
+        }
+        Limit-OperationalLogFileUnderLock -Path ($LogPath + ".1")
+    } catch {
+    }
+}
+
+function Write-OperationalLogLine {
+    param([string]$Line)
+
+    if ($script:readOnlyPassActive) { return $false }
+    $writeLock = $null
+    $stream = $null
+    try {
+        $writeLock = Enter-ExclusiveFileLock -TargetPath $LogPath -TimeoutMs 2500
+        Rotate-OperationalLogUnderLock
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        $payload = $encoding.GetBytes(([string]$Line).TrimEnd("`r", "`n") + [Environment]::NewLine)
+        $stream = New-Object System.IO.FileStream(
+            $LogPath,
+            [System.IO.FileMode]::Append,
+            [System.IO.FileAccess]::Write,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $stream.Write($payload, 0, $payload.Length)
+        $stream.Flush()
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        if ($writeLock) { $writeLock.Dispose() }
+    }
 }
 
 function Test-NameInSet {
@@ -1942,6 +2216,7 @@ function Get-GameFolderAliases {
         '^rocketleague$' { foreach ($value in @("rocketleague", "Rocket League")) { [void]$aliases.Add($value) } }
         '^rainbowsix|^rainbowsixvulkan$' { foreach ($value in @("Tom Clancy's Rainbow Six Siege", "Rainbow Six Siege", "RainbowSix")) { [void]$aliases.Add($value) } }
         '^cod|^modernwarfare|^warzone' { foreach ($value in @("Call of Duty", "Modern Warfare", "Warzone")) { [void]$aliases.Add($value) } }
+        '^discovery|^discoveryd$|^thefinals$' { foreach ($value in @("THE FINALS", "The Finals", "Discovery", "Discovery-d")) { [void]$aliases.Add($value) } }
     }
     return @($aliases | Where-Object { $_ } | Select-Object -Unique)
 }
@@ -2336,6 +2611,12 @@ function Test-SameGameSessionRoot {
     return $leftRoot.StartsWith($rightRoot + "\", [System.StringComparison]::OrdinalIgnoreCase) -or $rightRoot.StartsWith($leftRoot + "\", [System.StringComparison]::OrdinalIgnoreCase) -or $leftRoot.StartsWith($rightRoot + "/", [System.StringComparison]::OrdinalIgnoreCase) -or $rightRoot.StartsWith($leftRoot + "/", [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-MultiplayerGameSessionActive {
+    if (-not $networkUdpGuardEnabled -or -not $script:currentUdpGuard -or -not [bool]$script:currentUdpGuard.Active) { return $false }
+    if ([int]$script:currentUdpGuard.EndpointCount -lt $networkUdpGuardMinEndpoints) { return $false }
+    return (@($script:currentUdpGuard.Signals) -contains "multiplayer-udp")
+}
+
 function Get-RelatedUdpEndpointSummary {
     param(
         [object]$Anchor,
@@ -2393,6 +2674,65 @@ function Get-RelatedUdpEndpointSummary {
     return [pscustomobject]$result
 }
 
+function Get-BestRelatedUdpGameProcess {
+    param(
+        [string]$AnchorRoot,
+        [array]$Processes,
+        [hashtable]$CpuMap,
+        [hashtable]$UdpMap,
+        [object]$Foreground
+    )
+
+    if ([string]::IsNullOrWhiteSpace($AnchorRoot) -or -not $Processes -or -not $UdpMap -or $UdpMap.Count -eq 0) { return $null }
+    $best = $null
+    $bestScore = -1.0
+    foreach ($p in @($Processes)) {
+        $processIdValue = 0
+        try { $processIdValue = [int]$p.Id } catch { $processIdValue = 0 }
+        if ($processIdValue -le 0 -or -not $UdpMap.ContainsKey($processIdValue)) { continue }
+        $udpCount = [int]$UdpMap[$processIdValue]
+        if ($udpCount -lt $networkUdpGuardMinEndpoints) { continue }
+
+        $processNameText = [string]$p.ProcessName
+        $path = Get-ProcessPathText -Process $p
+        if ([string]::IsNullOrWhiteSpace($path) -and (Test-KnownGameExecutableName -ProcessName $processNameText)) {
+            $path = Resolve-GameExecutablePath -ProcessName $processNameText -GameName $processNameText -Processes $Processes
+        }
+        if ([string]::IsNullOrWhiteSpace($path)) { continue }
+
+        $processRoot = Get-GameSessionRootFromPath -Path $path
+        if (-not (Test-SameGameSessionRoot -Left $AnchorRoot -Right $processRoot)) { continue }
+
+        $role = Get-ProcessRole -ProcessName $processNameText -Path $path
+        if (Test-NeverGameProcess -ProcessId $processIdValue -ProcessName $processNameText -Path $path -Role $role) { continue }
+
+        $cpu = if ($CpuMap -and $CpuMap.ContainsKey($processIdValue)) { [double]$CpuMap[$processIdValue] } else { 0.0 }
+        $knownName = Test-KnownGameExecutableName -ProcessName $processNameText
+        $knownPath = Test-PathContainsFragment -Path $path -Fragments $knownGamePathFragments
+        $isForeground = $Foreground -and [int]$Foreground.Id -eq $processIdValue
+        $looksGame = (Test-RealGameProcessCandidate -ProcessId $processIdValue -ProcessName $processNameText -Path $path -Role $role -AllowKnownPathOnly -Foreground $Foreground -CpuPercent $cpu -UdpEndpoints $udpCount) -or $knownPath
+        if (-not $looksGame) { continue }
+
+        $score = ([double]$udpCount * 24.0) + ([double]$cpu * 7.0)
+        if ($knownName) { $score += 260.0 }
+        if ($knownPath -or $role -eq "GameCandidate") { $score += 160.0 }
+        if ($isForeground) { $score += 80.0 }
+        if ($score -gt $bestScore) {
+            $bestScore = $score
+            $best = [pscustomobject]@{
+                Process = $p
+                Path = $path
+                Root = $processRoot
+                Role = $role
+                Cpu = $cpu
+                Udp = $udpCount
+                Score = $score
+            }
+        }
+    }
+    return $best
+}
+
 
 function Test-KnownGameExecutableName {
     param([string]$ProcessName)
@@ -2443,6 +2783,7 @@ function Test-GenericGameProcessCandidate {
     $isForeground = $Foreground -and [int]$Foreground.Id -eq $ProcessId
     $isFullscreen = $isForeground -and [bool]$Foreground.IsFullscreen
     if ($isFullscreen -and $hasExePath) { return $true }
+    if ($isFullscreen -and $UdpEndpoints -ge $networkUdpGuardMinEndpoints) { return $true }
     if ($isForeground -and $hasExePath -and $UdpEndpoints -ge $networkUdpGuardMinEndpoints) { return $true }
     if ($isForeground -and $hasExePath -and $CpuPercent -ge [math]::Max(1.0, $networkUdpGuardGameCpuFloor)) { return $true }
 
@@ -2528,8 +2869,6 @@ function Get-AssistiveUdpEndpointSummaryForGame {
 function Find-OpenGameForUdpGuard {
     param([object]$Foreground, [array]$Processes, [hashtable]$CpuMap, [hashtable]$UdpMap, [hashtable]$ProfileMap)
     if (-not $Processes) { return $null }
-    $launcherSummary = Get-LauncherUdpEndpointSummary -Processes $Processes -UdpMap $UdpMap
-    $assistiveSummary = Get-AssistiveUdpEndpointSummaryForGame -Processes $Processes -UdpMap $UdpMap
     $best = $null; $bestScore = -1.0
     foreach ($p in @($Processes)) {
         $processIdValue = 0; try { $processIdValue = [int]$p.Id } catch { $processIdValue = 0 }
@@ -2550,17 +2889,28 @@ function Find-OpenGameForUdpGuard {
         $relatedEndpointCount = if ($related) { [int]$related.EndpointCount } else { 0 }
         $effectiveRelated = $related
         $endpointCount = [math]::Max($directUdp, $relatedEndpointCount)
-        if ($endpointCount -lt $networkUdpGuardMinEndpoints -and $knownName -and $launcherSummary -and [int]$launcherSummary.EndpointCount -ge $networkUdpGuardMinEndpoints) {
-            $effectiveRelated = $launcherSummary
-            $endpointCount = [int]$launcherSummary.EndpointCount
-        }
-        if ($endpointCount -lt $networkUdpGuardMinEndpoints -and $knownName -and $assistiveSummary -and [int]$assistiveSummary.EndpointCount -ge $networkUdpGuardMinEndpoints) {
-            $effectiveRelated = $assistiveSummary
-            $endpointCount = [int]$assistiveSummary.EndpointCount
-        }
+
         if ($endpointCount -lt $networkUdpGuardMinEndpoints) { continue }
         $root = Get-GameSessionRootFromPath -Path $path
-        $signals = @('udp-session', 'open-game-lock', 'local-contention-only')
+        if ($directUdp -lt $networkUdpGuardMinEndpoints -and $relatedEndpointCount -ge $networkUdpGuardMinEndpoints -and -not [string]::IsNullOrWhiteSpace($root)) {
+            $relatedPrimary = Get-BestRelatedUdpGameProcess -AnchorRoot $root -Processes $Processes -CpuMap $CpuMap -UdpMap $UdpMap -Foreground $Foreground
+            if ($relatedPrimary -and [int]$relatedPrimary.Udp -ge $networkUdpGuardMinEndpoints) {
+                $p = $relatedPrimary.Process
+                $processIdValue = [int]$p.Id
+                $processNameText = [string]$p.ProcessName
+                $path = [string]$relatedPrimary.Path
+                $role = [string]$relatedPrimary.Role
+                $cpu = [double]$relatedPrimary.Cpu
+                $directUdp = [int]$relatedPrimary.Udp
+                $root = [string]$relatedPrimary.Root
+                $knownName = Test-KnownGameExecutableName -ProcessName $processNameText
+                $knownPath = Test-PathContainsFragment -Path $path -Fragments $knownGamePathFragments
+                $isForeground = $Foreground -and [int]$Foreground.Id -eq $processIdValue
+                $endpointCount = [math]::Max($directUdp, $relatedEndpointCount)
+            }
+        }
+        $signals = @('udp-session', 'open-game-lock', 'multiplayer-udp', 'local-contention-only')
+        if ($directUdp -ge $networkUdpGuardMinEndpoints -and $relatedEndpointCount -ge $networkUdpGuardMinEndpoints) { $signals += 'root-canonical-game-anchor' }
         if ($directUdp -ge $networkUdpGuardMinEndpoints) { $signals += 'direct-udp' }
         elseif ($effectiveRelated -and [int]$effectiveRelated.EndpointCount -gt 0) { $signals += @($effectiveRelated.Signals); $signals += 'foreground-associated' }
         if ($knownName) { $signals += 'known-game-executable' }
@@ -2661,6 +3011,7 @@ function Get-UdpConfidenceReason {
     $set = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($s in @($Signals)) { if ($s) { [void]$set.Add([string]$s) } }
     if ($set.Contains("direct-udp")) { return "UDP direto no jogo" }
+    if ($set.Contains("multiplayer-udp") -and $set.Contains("foreground-associated")) { return "Sessao UDP relacionada ao jogo" }
     if ($set.Contains("open-game-lock") -and $set.Contains("launcher-associated-helper")) { return "Jogo aberto com UDP em launcher/helper relacionado" }
     if ($set.Contains("open-game-lock")) { return "Jogo aberto protegido pelo Zero Ping" }
     if ($set.Contains("foreground-associated")) { return "UDP em helper relacionado ao jogo" }
@@ -2727,15 +3078,15 @@ function Remove-ZeroPingQosManagedPolicies {
 function Ensure-ZeroPingQosPolicy {
     param([object]$Context)
     if ([string]::IsNullOrWhiteSpace([string]$networkUdpGuardQosMode) -or [string]::Equals([string]$networkUdpGuardQosMode, "Off", [System.StringComparison]::OrdinalIgnoreCase)) {
-        [void](Remove-ZeroPingQosManagedPolicies)
+        if (-not $script:readOnlyPassActive) { [void](Remove-ZeroPingQosManagedPolicies) }
         return "Off"
     }
     if (-not $networkUdpGuardEnabled) {
-        [void](Remove-ZeroPingQosManagedPolicies)
+        if (-not $script:readOnlyPassActive) { [void](Remove-ZeroPingQosManagedPolicies) }
         return "Off"
     }
     if (-not $Context -or -not [bool]$Context.Active) {
-        [void](Remove-ZeroPingQosManagedPolicies)
+        if (-not $script:readOnlyPassActive) { [void](Remove-ZeroPingQosManagedPolicies) }
         return "Ready"
     }
     if (-not (Test-ProcessElevatedRuntime)) { return "NeedsAdmin" }
@@ -2757,6 +3108,13 @@ function Ensure-ZeroPingQosPolicy {
     foreach ($path in @($paths)) {
         $name = $prefix + " " + (Get-StableShortHash -Text ([string]$path))
         if (-not $targetNames.Contains($name)) { [void]$targetNames.Add($name) }
+    }
+    if ($script:readOnlyPassActive) {
+        $existingNames = @((Get-ZeroPingQosManagedPolicies) | ForEach-Object { [string]$_.Name })
+        foreach ($targetName in @($targetNames)) {
+            if ($existingNames -contains [string]$targetName) { return "Active" }
+        }
+        return "Ready"
     }
     [void](Remove-ZeroPingQosManagedPolicies -KeepNames ([string[]]@($targetNames)))
 
@@ -2919,7 +3277,7 @@ function Get-GpuPressureSnapshot {
         ProcessDedicatedMBByPid = $dedicated
         ProcessSharedMBByPid = $shared
     }
-    try { $snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $gpuPressureStatePath -Encoding UTF8 } catch { }
+    try { Write-StateObject -Path $gpuPressureStatePath -Depth 6 -Value $snapshot } catch { }
     return $snapshot
 }
 
@@ -3029,7 +3387,7 @@ function Write-RollbackAudit {
             EcoOk = @($items | Where-Object { [string]$_.PowerThrottling -eq "OK" }).Count
             Errors = @($items | Where-Object { ([string]$_.PriorityRestore + [string]$_.Priority + [string]$_.MemoryPriority + [string]$_.IoPriority + [string]$_.CpuAffinity + [string]$_.PowerThrottling) -match "Error|Denied|Access" } | Select-Object -First 12)
         }
-        $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $rollbackAuditStatePath -Encoding UTF8
+        Write-StateObject -Path $rollbackAuditStatePath -Depth 5 -Value $state
     } catch { }
 }
 
@@ -3075,6 +3433,7 @@ function Write-EngineDiagnostic {
         [object]$Data
     )
 
+    if ($script:readOnlyPassActive) { return }
     if ((Get-DiagnosticLevelValue -Level $Level) -gt (Get-DiagnosticLevelValue -Level $diagnosticLevel)) { return }
     try {
         Rotate-LogFile -Path $diagnosticLogPath -MaxMB $diagnosticMaxMB -MaxFiles $diagnosticMaxFiles
@@ -3124,6 +3483,26 @@ function Test-UdpGameCandidate {
 function Test-VramPressureActive {
     if (-not $vramPressureMode -or -not $script:currentGpuPressure -or -not [bool]$script:currentGpuPressure.Available) { return $false }
     return ([string]$script:currentGpuPressure.Pressure -in @("Elevated", "Critical", "Busy"))
+}
+
+function Test-GameVramPrioritySession {
+    param(
+        [int]$GamePid,
+        [object]$UdpGuard
+    )
+
+    if (-not $gameVramPriorityMode) { return $false }
+    if ($GamePid -le 0) { return $false }
+    if ($script:currentIntent -and [string]$script:currentIntent.Kind -eq "Gaming") { return $true }
+    if ($UdpGuard -and [bool]$UdpGuard.Active -and [int]$UdpGuard.GamePid -eq $GamePid) { return $true }
+    return $false
+}
+
+function Test-GameVramPriorityActive {
+    if (-not $gameVramPriorityMode) { return $false }
+    if (-not $script:currentGpuOptimization -or -not [bool]$script:currentGpuOptimization.Active) { return $false }
+    if ([int]$script:currentGpuOptimization.GamePid -le 0) { return $false }
+    return ([string]$script:currentGpuOptimization.Status -eq "GameVramPriority")
 }
 
 function Get-StreamingContext {
@@ -3203,7 +3582,7 @@ function Get-StreamingContext {
         Processes = @($streamingApps | Select-Object -First 8)
         Helpers = @($streamingHelpers | Sort-Object CpuPercent -Descending | Select-Object -First 8)
     }
-    try { $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $streamGuardStatePath -Encoding UTF8 } catch { }
+    try { Write-StateObject -Path $streamGuardStatePath -Depth 6 -Value $state } catch { }
     return $state
 }
 
@@ -3217,6 +3596,7 @@ function Get-GpuOptimizationContext {
         Status = if ($gpuPressureMonitor) { "Ready" } else { "Off" }
         Game = ""
         GamePid = 0
+        GameRoot = ""
         CpuPercent = 0.0
         GpuPercent = 0.0
         DedicatedMB = 0.0
@@ -3226,7 +3606,7 @@ function Get-GpuOptimizationContext {
         Reason = ""
     }
     if (-not $gpuPressureMonitor) {
-        try { $base | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $gpuOptimizationStatePath -Encoding UTF8 } catch { }
+        try { Write-StateObject -Path $gpuOptimizationStatePath -Depth 5 -Value $base } catch { }
         return $base
     }
 
@@ -3252,12 +3632,14 @@ function Get-GpuOptimizationContext {
     }
     if (-not $anchor) {
         $base.Reason = "No protected game workload detected"
-        try { $base | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $gpuOptimizationStatePath -Encoding UTF8 } catch { }
+        try { Write-StateObject -Path $gpuOptimizationStatePath -Depth 5 -Value $base } catch { }
         return $base
     }
 
     $gameProcessId = [int]$anchor.Id
     if ([string]::IsNullOrWhiteSpace($anchorPath)) { $anchorPath = Get-ProcessPathTextFromObject -ProcessLike $anchor }
+    $gameRoot = Get-GameSessionRootFromPath -Path $anchorPath
+    if ([string]::IsNullOrWhiteSpace($gameRoot) -and $UdpGuard -and [bool]$UdpGuard.Active) { $gameRoot = [string]$UdpGuard.GameRoot }
     $cpu = if ($CpuMap -and $CpuMap.ContainsKey($gameProcessId)) { [double]$CpuMap[$gameProcessId] } else { 0.0 }
     $gpu = 0.0
     $dedicated = 0.0
@@ -3265,13 +3647,16 @@ function Get-GpuOptimizationContext {
     if ($GpuSnapshot -and $GpuSnapshot.ProcessDedicatedMBByPid -and $GpuSnapshot.ProcessDedicatedMBByPid.ContainsKey($gameProcessId)) { $dedicated = [double]$GpuSnapshot.ProcessDedicatedMBByPid[$gameProcessId] }
     $vramActive = Test-VramPressureActive
     $cpuAssist = ($script:currentCpuBoundAssist -and [bool]$script:currentCpuBoundAssist.Active -and [int]$script:currentCpuBoundAssist.GamePid -eq $gameProcessId)
-    $status = if ($vramActive) { "VRAMPressureGuard" } elseif ($cpuAssist) { "CpuBoundAssist" } elseif ($gpu -gt 1.0 -or $dedicated -gt 64.0) { "GameWorkloadProtected" } else { "Ready" }
+    $gameVramPriority = Test-GameVramPrioritySession -GamePid $gameProcessId -UdpGuard $UdpGuard
+    $status = if ($vramActive) { "VRAMPressureGuard" } elseif ($cpuAssist) { "CpuBoundAssist" } elseif ($gameVramPriority) { "GameVramPriority" } elseif ($gpu -gt 1.0 -or $dedicated -gt 64.0) { "GameWorkloadProtected" } else { "Ready" }
     $active = ($status -ne "Ready")
-    $strategy = if ($vramActive) { "reduce-surrounding-contention" } elseif ($cpuAssist) { "release-cpu-for-game" } elseif ($active) { "protect-game-workload" } else { "observe" }
+    $strategy = if ($vramActive) { "reduce-surrounding-contention" } elseif ($cpuAssist) { "release-cpu-for-game" } elseif ($gameVramPriority) { "reserve-vram-for-game" } elseif ($active) { "protect-game-workload" } else { "observe" }
     $reason = if ($vramActive) {
         "VRAM pressure detected; surrounding helpers are softened, driver and clocks untouched"
     } elseif ($cpuAssist) {
         "CPU-bound game detected; background contention is reduced to help GPU utilization"
+    } elseif ($gameVramPriority) {
+        "Game session active; surrounding GPU/VRAM consumers are softened before pressure builds"
     } elseif ($active) {
         "Game GPU workload detected and protected from background policy"
     } else {
@@ -3285,6 +3670,7 @@ function Get-GpuOptimizationContext {
         Status = $status
         Game = [string]$anchor.ProcessName
         GamePid = $gameProcessId
+        GameRoot = $gameRoot
         CpuPercent = [math]::Round($cpu, 1)
         GpuPercent = [math]::Round($gpu, 1)
         DedicatedMB = [math]::Round($dedicated, 1)
@@ -3293,7 +3679,7 @@ function Get-GpuOptimizationContext {
         Strategy = $strategy
         Reason = $reason
     }
-    try { $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $gpuOptimizationStatePath -Encoding UTF8 } catch { }
+    try { Write-StateObject -Path $gpuOptimizationStatePath -Depth 5 -Value $state } catch { }
     return $state
 }
 
@@ -3563,6 +3949,7 @@ function Get-ShaderBoostCoordinator {
     )
 
     $started = Get-Date
+    $previousState = Read-StateObject -Path $shaderBoostStatePath
     $modules = @(
         "ShaderBoostCoordinator",
         "ShaderCapabilityDetector",
@@ -3758,15 +4145,18 @@ function Get-ShaderBoostCoordinator {
         ErrorCode = 0
     }
     try {
-        if (-not (Get-Variable -Name lastShaderBoostLogKey -Scope Script -ErrorAction SilentlyContinue)) { $script:lastShaderBoostLogKey = "" }
         $logKey = "{0}|{1}|{2}|{3}|{4}|{5}" -f $stateName, $gamePid, [bool]$state.CompilationPossible, [bool]$driverChange.Changed, [bool]$gameUpdate.Changed, $readiness
-        if ($script:lastShaderBoostLogKey -ne $logKey) {
-            Write-EngineDiagnostic -Level "Info" -Event "ShaderBoost initialized" -Data $eventData
+        $previousLogKey = ""
+        if ($previousState) {
+            $previousLogKey = "{0}|{1}|{2}|{3}|{4}|{5}" -f ([string]$previousState.State), ([int]$previousState.GamePid), ([bool]$previousState.CompilationPossible), ([bool]$previousState.DriverChange.Changed), ([bool]$previousState.GameUpdate.Changed), ([int]$previousState.Readiness)
+        }
+        if ($previousLogKey -ne $logKey) {
+            $eventName = if ([string]::IsNullOrWhiteSpace($previousLogKey)) { "ShaderBoost initialized" } else { "ShaderBoost state changed" }
+            Write-EngineDiagnostic -Level "Info" -Event $eventName -Data $eventData
             if ($driverChange -and [bool]$driverChange.Changed) { Write-EngineDiagnostic -Level "Info" -Event "Driver change detected" -Data $eventData }
             if ($gameUpdate -and [bool]$gameUpdate.Changed) { Write-EngineDiagnostic -Level "Info" -Event "Game update detected" -Data $eventData }
             if ($stateName -in @("CacheCold", "CacheOutdated")) { Write-EngineDiagnostic -Level "Info" -Event "Cache marked cold" -Data $eventData }
             if ($compilation -and [bool]$compilation.Possible) { Write-EngineDiagnostic -Level "Info" -Event "Possible shader compilation detected" -Data $eventData }
-            $script:lastShaderBoostLogKey = $logKey
         }
     } catch { }
     return $state
@@ -3807,7 +4197,7 @@ function Write-EngineHealthState {
             Elevated = (Test-ProcessElevatedRuntime)
         }
         $script:currentEngineHealth = $state
-        $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $engineHealthStatePath -Encoding UTF8
+        Write-StateObject -Path $engineHealthStatePath -Depth 5 -Value $state
         Write-EngineDiagnostic -Level "Info" -Event "health" -Data $state
     } catch { }
 }
@@ -3816,10 +4206,15 @@ function Test-UdpProtectedProcess {
     if (-not $networkUdpGuardEnabled -or -not $script:currentUdpGuard -or -not [bool]$script:currentUdpGuard.Active) { return $false }
     foreach ($processIdValue in @($script:currentUdpGuard.ProtectedPids)) { try { if ([int]$processIdValue -eq $ProcessId) { return $true } } catch { } }
     if ([int]$script:currentUdpGuard.GamePid -eq $ProcessId) { return $true }
+    $processRoot = ""
+    if (-not [string]::IsNullOrWhiteSpace($Path)) { $processRoot = Get-GameSessionRootFromPath -Path $Path }
+    $guardRoot = [string]$script:currentUdpGuard.GameRoot
+    if (-not [string]::IsNullOrWhiteSpace($processRoot) -and -not [string]::IsNullOrWhiteSpace($guardRoot) -and (Test-SameGameSessionRoot -Left $processRoot -Right $guardRoot)) { return $true }
     foreach ($guardPath in @($script:currentUdpGuard.ProtectedPaths)) {
         if (-not [string]::IsNullOrWhiteSpace($Path) -and -not [string]::IsNullOrWhiteSpace([string]$guardPath)) {
             if ($Path.Equals([string]$guardPath, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
-            if (Test-SameGameSessionRoot -Left $Path -Right ([string]$guardPath)) { return $true }
+            $protectedRoot = Get-GameSessionRootFromPath -Path ([string]$guardPath)
+            if (-not [string]::IsNullOrWhiteSpace($processRoot) -and -not [string]::IsNullOrWhiteSpace($protectedRoot) -and (Test-SameGameSessionRoot -Left $processRoot -Right $protectedRoot)) { return $true }
         }
     }
     return $false
@@ -3849,7 +4244,7 @@ function Get-UdpGuardContext {
         $role = Get-ProcessRole -ProcessName $processNameText -Path $path
         if (-not (Test-UdpGameCandidate -ProcessId $processIdValue -ProcessName $processNameText -Path $path -Role $role -Foreground $Foreground -CpuPercent $cpu -UdpEndpoints $udpCount)) { continue }
         $root = Get-GameSessionRootFromPath -Path $path
-        $signals = @("udp-session", "direct-udp", "local-contention-only")
+        $signals = @("udp-session", "direct-udp", "multiplayer-udp", "local-contention-only")
         if ($Foreground -and [int]$Foreground.Id -eq $processIdValue) { $signals += "foreground-udp" }
         if ($role -eq "GameCandidate") { $signals += "known-game-path" }
         if ($directKnownName) { $signals += "known-game-executable" }
@@ -3879,7 +4274,7 @@ function Get-UdpGuardContext {
             if ($anchorLooksLikeGame -and -not [string]::IsNullOrWhiteSpace($anchorRoot) -and ([bool]$Foreground.IsFullscreen -or $anchorRole -eq "GameCandidate" -or (Test-PathContainsFragment -Path $anchorPath -Fragments $knownGamePathFragments) -or $anchorCpu -ge $networkUdpGuardGameCpuFloor)) {
                 $related = Get-RelatedUdpEndpointSummary -Anchor $anchor -AnchorPath $anchorPath -Processes $Processes -UdpMap $UdpMap
                 if ([int]$related.EndpointCount -ge $networkUdpGuardMinEndpoints) {
-                    $signals = @("udp-session", "foreground-associated", "local-contention-only") + @($related.Signals)
+                    $signals = @("udp-session", "foreground-associated", "multiplayer-udp", "local-contention-only") + @($related.Signals)
                     if ([bool]$Foreground.IsFullscreen) { $signals += "fullscreen" }
                     if ($anchorRole -eq "GameCandidate" -or (Test-PathContainsFragment -Path $anchorPath -Fragments $knownGamePathFragments)) { $signals += "known-game-path" }
                     $confidence = 52 + [math]::Min(18, ([int]$related.EndpointCount * 6)) + [math]::Min(12, [int]($anchorCpu * 4.0))
@@ -3926,7 +4321,7 @@ function Get-UdpGuardContext {
 function Write-UdpGuardState {
     try {
         $state = if ($script:currentUdpGuard) { $script:currentUdpGuard } else { [pscustomobject]@{ Enabled=[bool]$networkUdpGuardEnabled; Active=$false; Mode="Off"; Game=""; GamePid=0; GamePath=""; GameRoot=""; EndpointCount=0; ProcessCount=0; Confidence=0; ConfidenceLabel="None"; Reason=""; Source=""; ShieldMode="Off"; ProtectedCount=0; ProtectedPids=@(); ProtectedPaths=@(); Signals=@(); QosStatus=if($networkUdpGuardEnabled){"Ready"}else{"Off"}; NoStackTweaks=[bool]$networkUdpGuardNoStackTweaks } }
-        $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $udpGuardStatePath -Encoding UTF8
+        Write-StateObject -Path $udpGuardStatePath -Depth 6 -Value $state
     } catch { }
 }
 
@@ -4135,7 +4530,11 @@ function Get-GameProfileKey {
     param([object]$Intent)
 
     if (-not $Intent -or [string]::IsNullOrWhiteSpace([string]$Intent.Name)) { return "" }
-    if ($Intent.Path) { return "path:" + ([string]$Intent.Path).ToLowerInvariant() }
+    if ($Intent.Path) {
+        $root = Get-GameSessionRootFromPath -Path ([string]$Intent.Path)
+        if (-not [string]::IsNullOrWhiteSpace($root)) { return "root:" + $root.Trim().ToLowerInvariant() }
+        return "path:" + ([string]$Intent.Path).ToLowerInvariant()
+    }
     return "name:" + ([string]$Intent.Name).ToLowerInvariant()
 }
 
@@ -5156,6 +5555,73 @@ function Test-TemporaryProtected {
     return $Map.ContainsKey($key)
 }
 
+function Get-ProcessStartTimeUtcText {
+    param([System.Diagnostics.Process]$Process)
+
+    if (-not $Process) { return "" }
+    try {
+        $started = $Process.StartTime
+        if (-not $started) { return "" }
+        return $started.ToUniversalTime().ToString("o")
+    } catch {
+        return ""
+    }
+}
+
+function Test-StateProcessIdentity {
+    param(
+        [object]$Item,
+        [System.Diagnostics.Process]$Process,
+        [string]$Path
+    )
+
+    if (-not $Item -or -not $Process) { return $true }
+    $savedPath = [string]$Item.Path
+    if (-not [string]::IsNullOrWhiteSpace($savedPath)) {
+        if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+        if (-not $savedPath.Equals($Path, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+
+    $savedStart = [string]$Item.StartTimeUtc
+    if (-not [string]::IsNullOrWhiteSpace($savedStart)) {
+        try {
+            $expected = [DateTime]::Parse($savedStart, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+            $actual = $Process.StartTime.ToUniversalTime()
+            if ([math]::Abs(($actual - $expected).TotalSeconds) -gt 2.0) { return $false }
+        } catch {
+            return $false
+        }
+    }
+
+    return $true
+}
+
+function Get-LiveForegroundProtectionContext {
+    $foregroundPid = [BackgroundNapNative]::GetForegroundPid()
+    $foregroundProcess = if ($foregroundPid -gt 0) { Get-Process -Id $foregroundPid -ErrorAction SilentlyContinue } else { $null }
+    $processes = @(Get-Process -ErrorAction SilentlyContinue)
+    $parentByPid = Get-ProcessParentIdMap
+    $treePids = ConvertTo-ProcessIdSet -Value (Get-RelatedProcessIdSet -RootPid $foregroundPid -ParentByPid $parentByPid -Processes $processes -MaxDepth 5)
+    return [pscustomobject]@{
+        Pid = [int]$foregroundPid
+        ProcessName = if ($foregroundProcess) { [string]$foregroundProcess.ProcessName } else { "" }
+        TreePids = $treePids
+    }
+}
+
+function Test-LiveForegroundProtected {
+    param(
+        [object]$Context,
+        [System.Diagnostics.Process]$Process
+    )
+
+    if (-not $Context -or -not $Process) { return $false }
+    if ([int]$Context.Pid -eq [int]$Process.Id) { return $true }
+    if ($Context.TreePids -and $Context.TreePids.Contains([int]$Process.Id)) { return $true }
+    if ($skipForegroundName -and -not [string]::IsNullOrWhiteSpace([string]$Context.ProcessName) -and [string]$Context.ProcessName -ieq [string]$Process.ProcessName) { return $true }
+    return $false
+}
+
 function Get-ProcessStartAgeSeconds {
     param([System.Diagnostics.Process]$Process)
 
@@ -5462,7 +5928,7 @@ function Get-CandidateWeight {
             "Critical" { $weight *= 1.38 }
         }
     }
-    if ($perGameProfiles -and [int]$Row.GameAggressionBias -gt 0 -and [string]$script:currentIntent.Kind -eq "Gaming") {
+    if ($perGameProfiles -and [int]$Row.GameAggressionBias -gt 0 -and [string]$script:currentIntent.Kind -eq "Gaming" -and -not (Test-MultiplayerGameSessionActive)) {
         $weight *= (1.0 + ([int]$Row.GameAggressionBias * 0.12))
     }
     if ($networkUdpGuardEnabled -and $script:currentUdpGuard -and [bool]$script:currentUdpGuard.Active) {
@@ -5477,6 +5943,13 @@ function Get-CandidateWeight {
     if ([bool]$Row.CpuBoundAssist) { $weight *= $cpuBoundBackgroundBoost }
     if ([bool]$Row.GpuHelperPressure) { $weight *= 1.24 }
     if ([bool]$Row.VramPressureActive -and -not [bool]$Row.UdpGameProtected -and -not $Row.GuardReason -and -not [bool]$Row.SwitchFastWake) { $weight *= 1.12 }
+    if ([bool]$Row.GameVramPriorityActive -and -not [bool]$Row.UdpGameProtected -and -not $Row.GuardReason -and -not [bool]$Row.SwitchFastWake) {
+        if (Test-GameVramPriorityCandidate -Row $Row) {
+            $weight *= 1.10
+        } elseif ([double]$Row.GpuDedicatedMB -gt 0.0 -or [double]$Row.GpuPercent -gt 0.0) {
+            $weight *= 1.03
+        }
+    }
     if (Test-StreamingSafeLaneActive) {
         if ([string]$Row.Role -in @("Streaming", "Communication", "Media", "GameCandidate")) {
             $weight *= 0.20
@@ -5494,7 +5967,7 @@ function Get-CandidateWeight {
         if ([string]$Row.Role -in @("Browser", "LauncherHelper", "StreamHelper")) {
             $weight *= 1.16
         } elseif ([string]$Row.Role -notin @("Streaming", "Communication", "Media", "GameCandidate", "Professional", "Development")) {
-            $weight *= 1.08
+            $weight *= 1.03
         }
     }
     return [math]::Round($weight, 3)
@@ -5529,7 +6002,7 @@ function Get-NapPolicy {
             }
         }
     }
-    if ($perGameProfiles -and [int]$Row.GameAggressionBias -gt 0 -and [string]$script:currentIntent.Kind -eq "Gaming") {
+    if ($perGameProfiles -and [int]$Row.GameAggressionBias -gt 0 -and [string]$script:currentIntent.Kind -eq "Gaming" -and -not (Test-MultiplayerGameSessionActive)) {
         $deepMinimum = [math]::Min($deepMinimum, 110.0)
         $deepCpuLimit = [math]::Max($deepCpuLimit, 0.9)
     }
@@ -5561,6 +6034,10 @@ function Get-NapPolicy {
             $reason = "user-deep-softened"
         }
         $policySource = "user"
+    } elseif (Test-GameVramPriorityCandidate -Row $Row) {
+        $tier = "Balanced"
+        $reason = "game-vram-priority-helper"
+        $policySource = "gpu-vram"
     } elseif ([string]$Row.Role -eq "LauncherHelper" -and -not [bool]$Row.SwitchFastWake -and -not $Row.GuardReason -and -not [bool]$Row.UdpGameProtected) {
         if ([double]$Row.CpuPercent -ge 0.2 -or [int]$Row.BurstCount -gt 0 -or [double]$Row.WorkingSetMB -ge 80.0) {
             $tier = "Balanced"
@@ -5809,6 +6286,26 @@ function Test-VramActionCandidate {
     return $false
 }
 
+function Test-GameVramPriorityCandidate {
+    param([object]$Row)
+
+    if (-not $gameVramPriorityMode) { return $false }
+    if (-not (Test-GameVramPriorityActive)) { return $false }
+    if (-not [bool]$Row.GpuOptimizationActive) { return $false }
+    if ([int]$Row.Id -eq [int]$script:currentGpuOptimization.GamePid) { return $false }
+    if ([bool]$Row.ForegroundTreeProtected -or [bool]$Row.NewProcessStabilizing) { return $false }
+    if ([bool]$Row.UdpGameProtected -or $Row.GuardReason -or [bool]$Row.SwitchFastWake) { return $false }
+    if ([string]$Row.AppPolicy -eq "Protect") { return $false }
+    if ($realtimeFriendlyNames.Contains([string]$Row.ProcessName)) { return $false }
+    if ([string]$Row.Role -notin @("Browser", "Launcher", "LauncherHelper")) { return $false }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Row.GameSessionRoot) -and -not [string]::IsNullOrWhiteSpace([string]$script:currentGpuOptimization.GameRoot) -and (Test-SameGameSessionRoot -Left ([string]$Row.GameSessionRoot) -Right ([string]$script:currentGpuOptimization.GameRoot))) { return $false }
+    if ([double]$Row.GpuDedicatedMB -le 0.0 -and [double]$Row.GpuPercent -le 0.0) { return $false }
+    if ([double]$Row.CpuPercent -gt $gameVramPriorityMaxCpuPercent) { return $false }
+    if ([double]$Row.GpuDedicatedMB -ge $gameVramPriorityDedicatedMemoryMB) { return $true }
+    if ([double]$Row.GpuPercent -ge $gameVramPriorityGpuPercent -and [double]$Row.WorkingSetMB -ge 128.0) { return $true }
+    return $false
+}
+
 function Test-VramActionAffinityCandidate {
     param(
         [object]$Row,
@@ -5818,6 +6315,16 @@ function Test-VramActionAffinityCandidate {
     if (-not (Test-VramActionCandidate -Row $Row)) { return $false }
     if (-not $Policy -or [string]$Policy.Tier -eq "Light") { return $false }
     return $true
+}
+
+function Test-GameVramPriorityAffinityCandidate {
+    param(
+        [object]$Row,
+        [object]$Policy
+    )
+
+    return $false
+
 }
 
 function Set-ProcessAffinityMask {
@@ -5861,11 +6368,10 @@ function Find-StateProcessItem {
 
     if (-not $State -or -not $State.Processes -or -not $Process) { return $null }
     $matches = @($State.Processes | Where-Object { [int]$_.Id -eq [int]$Process.Id })
-    if ($Path) {
-        $pathMatches = @($matches | Where-Object { $_.Path -and ([string]$_.Path).Equals($Path, [System.StringComparison]::OrdinalIgnoreCase) })
-        if ($pathMatches.Count -gt 0) { $matches = $pathMatches }
-    }
-    if ($matches.Count -gt 0) { return $matches[0] }
+    if ($matches.Count -le 0) { return $null }
+
+    $verified = @($matches | Where-Object { Test-StateProcessIdentity -Item $_ -Process $Process -Path $Path })
+    if ($verified.Count -gt 0) { return $verified[0] }
     return $null
 }
 
@@ -6026,11 +6532,13 @@ function Get-BackgroundProcessRows {
     $burstMap = Read-BurstMap
 
     $foregroundSwitchItem = $null
-    if ($foregroundSwitchAccelerator -and $foreground.Id -gt 0 -and $foreground.ProcessName) {
+    if (-not $script:readOnlyPassActive -and $foregroundSwitchAccelerator -and $foreground.Id -gt 0 -and $foreground.ProcessName) {
         $foregroundSwitchItem = Add-ForegroundSwitchObservation -Map $script:foregroundSwitchMap -ProcessName ([string]$foreground.ProcessName) -Path ([string]$foreground.Path) -ProcessId ([int]$foreground.Id)
+    } elseif ($foregroundSwitchAccelerator -and $foreground.Id -gt 0 -and $foreground.ProcessName) {
+        $foregroundSwitchItem = Get-ForegroundSwitchProfile -ProcessName ([string]$foreground.ProcessName) -Path ([string]$foreground.Path)
     }
 
-    if ($smartAutoProtect -and $foreground.Id -gt 0) {
+    if (-not $script:readOnlyPassActive -and $smartAutoProtect -and $foreground.Id -gt 0) {
         $fgProc = Get-Process -Id $foreground.Id -ErrorAction SilentlyContinue
         if ($fgProc) {
             Add-TemporaryProtection -Map $protectMap -Process $fgProc -Path $foreground.Path -Reason "ForegroundWake" -Minutes $autoProtectForegroundMinutes
@@ -6047,7 +6555,7 @@ function Get-BackgroundProcessRows {
     $all = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object ProcessName, Id)
     $parentByPid = Get-ProcessParentIdMap
     $foregroundTreePids = ConvertTo-ProcessIdSet -Value (Get-RelatedProcessIdSet -RootPid ([int]$foreground.Id) -ParentByPid $parentByPid -Processes $all -MaxDepth 5)
-    if ($smartAutoProtect -and $foregroundTreePids -and $foregroundTreePids.Count -gt 1) {
+    if (-not $script:readOnlyPassActive -and $smartAutoProtect -and $foregroundTreePids -and $foregroundTreePids.Count -gt 1) {
         foreach ($treeProc in @($all | Where-Object { $foregroundTreePids.Contains([int]$_.Id) })) {
             if ([int]$treeProc.Id -eq [int]$currentPid) { continue }
             if ([int]$treeProc.Id -eq [int]$foreground.Id) { continue }
@@ -6068,7 +6576,7 @@ function Get-BackgroundProcessRows {
     $script:currentShaderBoost = Get-ShaderBoostCoordinator -Foreground $foreground -Processes $all -CpuMap $cpuPercentByPid -GpuSnapshot $script:currentGpuPressure -UdpGuard $script:currentUdpGuard
     Write-IntentState
     Write-UdpGuardState
-    if ($smartAutoProtect -and $script:currentUdpGuard -and [bool]$script:currentUdpGuard.Active) {
+    if (-not $script:readOnlyPassActive -and $smartAutoProtect -and $script:currentUdpGuard -and [bool]$script:currentUdpGuard.Active) {
         $guardPids = @($script:currentUdpGuard.ProtectedPids)
         if ($guardPids.Count -eq 0 -and [int]$script:currentUdpGuard.GamePid -gt 0) { $guardPids = @([int]$script:currentUdpGuard.GamePid) }
         foreach ($guardPid in $guardPids) {
@@ -6088,6 +6596,15 @@ function Get-BackgroundProcessRows {
             $cpuPercent = [double]$cpuPercentByPid[[int]$p.Id]
         }
         $path = Get-ProcessPathText -Process $p
+        $gameSessionRoot = ""
+        if ($path) {
+            $candidateGameRoot = Get-GameSessionRootFromPath -Path $path
+            if (Test-PathContainsFragment -Path $path -Fragments $knownGamePathFragments) {
+                $gameSessionRoot = $candidateGameRoot
+            } elseif ($script:currentUdpGuard -and -not [string]::IsNullOrWhiteSpace([string]$script:currentUdpGuard.GameRoot) -and (Test-SameGameSessionRoot -Left $candidateGameRoot -Right ([string]$script:currentUdpGuard.GameRoot))) {
+                $gameSessionRoot = $candidateGameRoot
+            }
+        }
         $role = Get-ProcessRole -ProcessName $p.ProcessName -Path $path
         $processAgeSeconds = Get-ProcessStartAgeSeconds -Process $p
         $foregroundTreeProtected = ($foregroundTreePids -and $foregroundTreePids.Contains([int]$p.Id))
@@ -6102,10 +6619,10 @@ function Get-BackgroundProcessRows {
         try { $handleCount = [int]$p.HandleCount } catch { $handleCount = 0 }
         try { $threadCount = @($p.Threads).Count } catch { $threadCount = 0 }
 
-        if ($path -and $smartAutoProtect -and $skipHighCpu -and $cpuPercent -ge $effectiveHighCpuThreshold -and -not $foregroundTreeProtected -and -not $newProcessStabilizing -and $role -notin @("StreamHelper", "LauncherHelper")) {
+        if (-not $script:readOnlyPassActive -and $path -and $smartAutoProtect -and $skipHighCpu -and $cpuPercent -ge $effectiveHighCpuThreshold -and -not $foregroundTreeProtected -and -not $newProcessStabilizing -and $role -notin @("StreamHelper", "LauncherHelper")) {
             Add-TemporaryProtection -Map $protectMap -Process $p -Path $path -Reason "ActiveCpu" -Minutes $autoProtectHighCpuMinutes
         }
-        if ($path -and $smartBurstWatcher -and $p.Id -ne $foreground.Id -and $cpuPercent -ge $burstCpuThreshold -and $cpuPercent -lt $effectiveHighCpuThreshold) {
+        if (-not $script:readOnlyPassActive -and $path -and $smartBurstWatcher -and $p.Id -ne $foreground.Id -and $cpuPercent -ge $burstCpuThreshold -and $cpuPercent -lt $effectiveHighCpuThreshold) {
             Add-BurstObservation -Map $burstMap -Process $p -Path $path -CpuPercent $cpuPercent
         }
 
@@ -6116,6 +6633,7 @@ function Get-BackgroundProcessRows {
         $guardDecision = Get-GuardDecision -ProcessId ([int]$p.Id) -ProcessName $p.ProcessName -Path $path -Role $role -CpuPercent $cpuPercent -BurstCount $burstCount -Foreground $foreground -SwitchProfile $switchProfile -UdpEndpoints $udpEndpoints -UdpGameProtected:$udpGameProtected
         $gpuMetric = Get-GpuMetricForPid -ProcessId ([int]$p.Id)
         $vramPressureActive = Test-VramPressureActive
+        $gameVramPriorityActive = Test-GameVramPriorityActive
         $guardReasonText = if ($guardDecision) { [string]$guardDecision.Reason } else { "" }
         $gpuHelperPressure = Test-GpuHelperPressure -Role $role -CpuPercent $cpuPercent -GpuPercent ([double]$gpuMetric.Percent) -GpuDedicatedMB ([double]$gpuMetric.DedicatedMB) -UdpProtected:$udpGameProtected -GuardReason $guardReasonText -SwitchFastWake:$switchFastWake
         $cpuBoundBackground = $false
@@ -6147,7 +6665,9 @@ function Get-BackgroundProcessRows {
             EffectiveTrimMinimumMB = $effectiveTrimMinimumMB
             SessionId = $p.SessionId
             Path = $path
+            GameSessionRoot = $gameSessionRoot
             ProcessAgeSeconds = $processAgeSeconds
+            StartTimeUtc = Get-ProcessStartTimeUtcText -Process $p
             ForegroundTreeProtected = [bool]$foregroundTreeProtected
             NewProcessStabilizing = [bool]$newProcessStabilizing
             AppKey = if ($appPolicy) { [string]$appPolicy.Key } else { Get-AppIdentityKeyFromText -ProcessName $p.ProcessName -Path $path }
@@ -6168,6 +6688,7 @@ function Get-BackgroundProcessRows {
             GpuSharedMB = [double]$gpuMetric.SharedMB
             GpuHelperPressure = [bool]$gpuHelperPressure
             VramPressureActive = [bool]$vramPressureActive
+            GameVramPriorityActive = [bool]$gameVramPriorityActive
             CpuBoundAssist = [bool]$cpuBoundBackground
             StreamingActive = if ($script:currentStreamingContext) { [bool]$script:currentStreamingContext.Active } else { $false }
             StreamingProfile = if ($script:currentStreamingContext) { [string]$script:currentStreamingContext.Profile } else { "Off" }
@@ -6207,6 +6728,18 @@ function Get-BackgroundProcessRows {
     return $rows
 }
 
+function Remove-StaleStateSnapshots {
+    param([int]$Keep = 20)
+
+    if ($Keep -lt 1) { $Keep = 1 }
+    $snapshots = @(Get-ChildItem -LiteralPath $outDir -Filter "background-nap-state-*.json" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^background-nap-state-\d{8}-\d{6}\.json$' } |
+        Sort-Object LastWriteTimeUtc -Descending)
+    foreach ($snapshot in @($snapshots | Select-Object -Skip $Keep)) {
+        try { [System.IO.File]::Delete($snapshot.FullName) } catch { }
+    }
+}
+
 function New-StateSnapshot {
     param([array]$Rows)
 
@@ -6238,6 +6771,8 @@ function New-StateSnapshot {
                 ProcessorAffinity = $_.ProcessorAffinity
                 WorkingSetMB = $_.WorkingSetMB
                 Path = $_.Path
+                GameSessionRoot = $_.GameSessionRoot
+                StartTimeUtc = $_.StartTimeUtc
                 Role = $_.Role
                 AppPolicy = $_.AppPolicy
                 UdpGameProtected = [bool]$_.UdpGameProtected
@@ -6251,10 +6786,11 @@ function New-StateSnapshot {
             }
         })
     }
-    $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path -Encoding UTF8
+    Write-StateObject -Path $path -Depth 5 -Value $state
     if ($rollbackAudit) {
-        try { $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $rollbackStatePath -Encoding UTF8 } catch { }
+        try { Write-StateObject -Path $rollbackStatePath -Depth 5 -Value $state } catch { }
     }
+    if ($StateMode -eq "Timestamp") { Remove-StaleStateSnapshots -Keep 20 }
     return $path
 }
 
@@ -6320,7 +6856,7 @@ function Write-ApplySummaryLog {
     if (Test-StreamingSafeLaneActive) {
         $line += " streamGuard=active streamHelpers={0} streamGameProtect={1}" -f (@($Results | Where-Object { [string]$_.Role -eq "StreamHelper" }).Count), (@($Results | Where-Object { [string]$_.GuardReason -eq "StreamGameGuard" }).Count)
     }
-    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    [void](Write-OperationalLogLine -Line $line)
     Write-EngineDiagnostic -Level "Info" -Event $actionName -Data ([pscustomobject]@{
         Targets = $count
         Processes = $processCount
@@ -6374,6 +6910,7 @@ function Convert-NapResultGroupToScoreItem {
     $gpuShared = 0.0
     $gpuHelperPressure = $false
     $vramPressureActive = $false
+    $gameVramPriorityActive = $false
     $cpuBoundActive = $false
     $streamingActive = $false
     $streamingProfile = "Off"
@@ -6403,6 +6940,7 @@ function Convert-NapResultGroupToScoreItem {
         if ($item.GpuSharedMB -ne $null) { $gpuShared += [double]$item.GpuSharedMB }
         if ($item.GpuHelperPressure -ne $null -and [bool]$item.GpuHelperPressure) { $gpuHelperPressure = $true }
         if ($item.VramPressureActive -ne $null -and [bool]$item.VramPressureActive) { $vramPressureActive = $true }
+        if ($item.GameVramPriorityActive -ne $null -and [bool]$item.GameVramPriorityActive) { $gameVramPriorityActive = $true }
         if ($item.CpuBoundAssist -ne $null -and [bool]$item.CpuBoundAssist) { $cpuBoundActive = $true }
         if ($item.StreamingActive -ne $null -and [bool]$item.StreamingActive) {
             $streamingActive = $true
@@ -6477,6 +7015,7 @@ function Convert-NapResultGroupToScoreItem {
         GpuSharedMB = [math]::Round($gpuShared, 1)
         GpuHelperPressure = [bool]$gpuHelperPressure
         VramPressureActive = [bool]$vramPressureActive
+        GameVramPriorityActive = [bool]$gameVramPriorityActive
         CpuBoundAssist = [bool]$cpuBoundActive
         StreamingActive = [bool]$streamingActive
         StreamingProfile = $streamingProfile
@@ -6485,6 +7024,7 @@ function Convert-NapResultGroupToScoreItem {
         GpuOptimizationStatus = $gpuOptimizationStatus
         GpuOptimizationReason = $gpuOptimizationReason
         Path = $p.Path
+        GameSessionRoot = $p.GameSessionRoot
     }
 }
 
@@ -6504,7 +7044,7 @@ function Write-NapScore {
     $healthStatus = if ($script:currentEngineHealth) { [string]$script:currentEngineHealth.Status } else { "Unknown" }
     $healthSummary = if ($script:currentEngineHealth) { [string]$script:currentEngineHealth.Summary } else { "Pending" }
 
-    [pscustomobject]@{
+    $score = [pscustomobject]@{
         Timestamp = (Get-Date).ToString("o")
         AppCount = $groups.Count
         ProcessCount = @($Results).Count
@@ -6613,16 +7153,22 @@ function Write-NapScore {
         StreamGameProtectedCount = @($Results | Where-Object { [string]$_.GuardReason -eq "StreamGameGuard" }).Count
         Preview = [bool]$PreviewMode
         Items = $items
-    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8
+    }
+    Write-StateObject -Path $Path -Depth 6 -Value $score
 }
 
 function Invoke-ApplyOnce {
     param([bool]$SaveState = $true, [bool]$PreviewMode = $false)
 
-    if ($smartLearning) {
-        $script:learningMap = Read-LearningMap
-        $script:currentMemoryPressure = Get-SystemMemoryPressure
-    }
+    $enginePassLock = $null
+    try {
+        if (-not $PreviewMode) {
+            $enginePassLock = Enter-ExclusiveFileLock -TargetPath $enginePassLockPath -TimeoutMs 30000
+        }
+        if ($smartLearning) {
+            $script:learningMap = Read-LearningMap
+            $script:currentMemoryPressure = Get-SystemMemoryPressure
+        }
 
     $rows = @(Get-BackgroundProcessRows)
     $targetLimit = Get-EffectiveMaxTargets
@@ -6639,12 +7185,21 @@ function Invoke-ApplyOnce {
     $deepTargetsUsed = 0
     $affinityTargetsUsed = 0
     $vramActionTargetsUsed = 0
+    $gameVramPriorityAffinityTargetsUsed = 0
     $trimTargetsUsed = 0
+    $liveForegroundContext = Get-LiveForegroundProtectionContext
     $results = foreach ($row in $targets) {
         $p = Get-Process -Id $row.Id -ErrorAction SilentlyContinue
         if (-not $p) {
             continue
         }
+        $currentPath = Get-ProcessPathText -Process $p
+        if (-not (Test-StateProcessIdentity -Item $row -Process $p -Path $currentPath)) { continue }
+        $observedForegroundPid = [BackgroundNapNative]::GetForegroundPid()
+        if (-not $liveForegroundContext -or [int]$liveForegroundContext.Pid -ne [int]$observedForegroundPid) {
+            $liveForegroundContext = Get-LiveForegroundProtectionContext
+        }
+        if (Test-LiveForegroundProtected -Context $liveForegroundContext -Process $p) { continue }
 
         $policy = Get-NapPolicy -Row $row
         if ([string]$policy.Tier -eq "Deep") {
@@ -6689,26 +7244,37 @@ function Invoke-ApplyOnce {
             $powerStatus = Convert-Win32Result ([BackgroundNapNative]::SetPowerThrottling([int]$p.Id, $useEcoQos, $ignoreTimerResolution, $false))
         }
 
+        $observedForegroundPid = [BackgroundNapNative]::GetForegroundPid()
+        if (-not $liveForegroundContext -or [int]$liveForegroundContext.Pid -ne [int]$observedForegroundPid) {
+            $liveForegroundContext = Get-LiveForegroundProtectionContext
+        }
+        if (Test-LiveForegroundProtected -Context $liveForegroundContext -Process $p) {
+            if (-not $PreviewMode) { $null = Restore-ProcessRuntimeState -Process $p -Item $row -StatePathToUse $state -FallbackIfNapped:$true }
+            continue
+        }
+
         $affinityStatus = "Disabled"
         $affinityTarget = [UInt64]0
         $vramActionAffinity = Test-VramActionAffinityCandidate -Row $row -Policy $policy
+        $gameVramPriorityAffinity = (-not $vramActionAffinity) -and (Test-GameVramPriorityAffinityCandidate -Row $row -Policy $policy)
         $frameStabilityAffinity = Test-FrameStabilityAffinityCandidate -Row $row -Policy $policy
-        if ($vramActionAffinity -or (Test-StreamerAffinityCandidate -Row $row -Policy $policy) -or $frameStabilityAffinity) {
-            $budgetHit = if ($vramActionAffinity) { $vramActionTargetsUsed -ge $vramActionMaxAffinityTargets } else { $affinityTargetsUsed -ge $maxAffinityTargetsPerPass }
+        if ($vramActionAffinity -or $gameVramPriorityAffinity -or (Test-StreamerAffinityCandidate -Row $row -Policy $policy) -or $frameStabilityAffinity) {
+            $budgetHit = if ($vramActionAffinity) { $vramActionTargetsUsed -ge $vramActionMaxAffinityTargets } elseif ($gameVramPriorityAffinity) { $gameVramPriorityAffinityTargetsUsed -ge $gameVramPriorityMaxAffinityTargets } else { $affinityTargetsUsed -ge $maxAffinityTargetsPerPass }
             if ($budgetHit) {
-                $affinityStatus = if ($vramActionAffinity) { "BudgetSkippedVramAction" } else { "BudgetSkipped" }
+                $affinityStatus = if ($vramActionAffinity) { "BudgetSkippedVramAction" } elseif ($gameVramPriorityAffinity) { "BudgetSkippedGameVramPriority" } else { "BudgetSkipped" }
             } else {
-                $affinityTarget = if ($vramActionAffinity) { Get-StreamerAffinityMask -Percent $vramActionCpuAffinityPercent -IgnoreStreamerToggle } elseif ($frameStabilityAffinity) { Get-StreamerAffinityMask -Percent $frameStabilityBrowserAffinityPercent -IgnoreStreamerToggle } elseif ([bool]$row.CpuBoundAssist) { Get-StreamerAffinityMask -Percent $cpuBoundAffinityPercent } elseif ([string]$row.Role -eq "StreamHelper") { Get-StreamerAffinityMask -Percent $streamerBrowserHelperAffinityPercent } else { Get-StreamerAffinityMask }
+                $affinityTarget = if ($vramActionAffinity) { Get-StreamerAffinityMask -Percent $vramActionCpuAffinityPercent -IgnoreStreamerToggle } elseif ($gameVramPriorityAffinity) { Get-StreamerAffinityMask -Percent $gameVramPriorityCpuAffinityPercent -IgnoreStreamerToggle } elseif ($frameStabilityAffinity) { Get-StreamerAffinityMask -Percent $frameStabilityBrowserAffinityPercent -IgnoreStreamerToggle } elseif ([bool]$row.CpuBoundAssist) { Get-StreamerAffinityMask -Percent $cpuBoundAffinityPercent } elseif ([string]$row.Role -eq "StreamHelper") { Get-StreamerAffinityMask -Percent $streamerBrowserHelperAffinityPercent } else { Get-StreamerAffinityMask }
                 if ($affinityTarget -gt 0) {
                     if ($PreviewMode) {
-                        $affinityStatus = if ($vramActionAffinity) { "WouldLimitVramAction" } elseif ($frameStabilityAffinity) { "WouldLimitFrameStability" } else { "WouldLimit" }
+                        $affinityStatus = if ($vramActionAffinity) { "WouldLimitVramAction" } elseif ($gameVramPriorityAffinity) { "WouldLimitGameVramPriority" } elseif ($frameStabilityAffinity) { "WouldLimitFrameStability" } else { "WouldLimit" }
                     } else {
                         $affinityStatus = Set-ProcessAffinityMask -Process $p -Mask $affinityTarget
                         if ($vramActionAffinity -and $affinityStatus -eq "OK") { $affinityStatus = "OKVramAction" }
+                        if ($gameVramPriorityAffinity -and $affinityStatus -eq "OK") { $affinityStatus = "OKGameVramPriority" }
                         if ($frameStabilityAffinity -and $affinityStatus -eq "OK") { $affinityStatus = "OKFrameStability" }
                     }
                     if ($affinityStatus -ne "Disabled") {
-                        if ($vramActionAffinity) { $vramActionTargetsUsed++ } else { $affinityTargetsUsed++ }
+                        if ($vramActionAffinity) { $vramActionTargetsUsed++ } elseif ($gameVramPriorityAffinity) { $gameVramPriorityAffinityTargetsUsed++ } else { $affinityTargetsUsed++ }
                     }
                 }
             }
@@ -6734,12 +7300,20 @@ function Invoke-ApplyOnce {
                 $trimThreshold = [math]::Max(24.0, [math]::Round($trimThreshold * 0.82, 1))
             }
         }
-        if ([string]$row.Role -in @("StreamHelper", "LauncherHelper") -or [bool]$row.GpuHelperPressure -or ([bool]$row.VramPressureActive -and [double]$row.GpuDedicatedMB -gt 0.0)) {
+        if ([string]$row.Role -in @("StreamHelper", "LauncherHelper") -or [bool]$row.GpuHelperPressure -or [string]$policy.Reason -eq "game-vram-priority-helper" -or ([bool]$row.VramPressureActive -and [double]$row.GpuDedicatedMB -gt 0.0)) {
             $trimThreshold = [math]::Max($trimThreshold, ([double]$row.WorkingSetMB + 1.0))
         }
 
         if ($desktopGuarded) {
             $trimThreshold = [math]::Max($trimThreshold, [math]::Max($desktopGuardTrimFloorMB, ([double]$row.WorkingSetMB + 1.0)))
+        }
+        $observedForegroundPid = [BackgroundNapNative]::GetForegroundPid()
+        if (-not $liveForegroundContext -or [int]$liveForegroundContext.Pid -ne [int]$observedForegroundPid) {
+            $liveForegroundContext = Get-LiveForegroundProtectionContext
+        }
+        if (Test-LiveForegroundProtected -Context $liveForegroundContext -Process $p) {
+            if (-not $PreviewMode) { $null = Restore-ProcessRuntimeState -Process $p -Item $row -StatePathToUse $state -FallbackIfNapped:$true }
+            continue
         }
         $trimStatus = "SkippedBelowThreshold"
         if ($trimWorkingSet -and $row.WorkingSetMB -ge $trimThreshold) {
@@ -6817,6 +7391,7 @@ function Invoke-ApplyOnce {
             GpuSharedMB = $row.GpuSharedMB
             GpuHelperPressure = $row.GpuHelperPressure
             VramPressureActive = $row.VramPressureActive
+            GameVramPriorityActive = $row.GameVramPriorityActive
             CpuBoundAssist = $row.CpuBoundAssist
             StreamingActive = $row.StreamingActive
             StreamingProfile = $row.StreamingProfile
@@ -6832,6 +7407,7 @@ function Invoke-ApplyOnce {
             TrimWorkingSet = $trimStatus
             WorkingSetBeforeMB = $row.WorkingSetMB
             WorkingSetAfterMB = $afterMB
+            GameSessionRoot = $row.GameSessionRoot
             PrivateMemoryMB = $row.PrivateMemoryMB
             HandleCount = $row.HandleCount
             ThreadCount = $row.ThreadCount
@@ -6850,12 +7426,18 @@ function Invoke-ApplyOnce {
         Update-BehaviorProfiles -Rows $rows -Results $results
         Write-ContentionRadar -Rows $rows -Results $results
     }
-    Write-EngineHealthState -Rows $rows -Results $results
-    return $results
+        Write-EngineHealthState -Rows $rows -Results $results
+        return $results
+    } finally {
+        if ($enginePassLock) { $enginePassLock.Dispose() }
+    }
 }
 
 function Invoke-Restore {
-    if (-not $StatePath) {
+    $enginePassLock = $null
+    try {
+        $enginePassLock = Enter-ExclusiveFileLock -TargetPath $enginePassLockPath -TimeoutMs 30000
+        if (-not $StatePath) {
         $latest = Get-ChildItem -LiteralPath $outDir -Filter "background-nap-state-*.json" -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
@@ -6866,7 +7448,7 @@ function Invoke-Restore {
 
     $state = $null
     if ($StatePath -and (Test-Path -LiteralPath $StatePath)) {
-        $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+        $state = Read-StateObject -Path $StatePath
     }
 
     if (-not $state) {
@@ -6876,6 +7458,12 @@ function Invoke-Restore {
     $restoreResults = foreach ($item in @($state.Processes)) {
         $p = Get-Process -Id $item.Id -ErrorAction SilentlyContinue
         if (-not $p) {
+            continue
+        }
+
+        $path = Get-ProcessPathText -Process $p
+        if (-not (Test-StateProcessIdentity -Item $item -Process $p -Path $path)) {
+            [pscustomobject]@{ Id = $p.Id; ProcessName = $p.ProcessName; Status = "IdentityMismatch"; StatePath = $StatePath }
             continue
         }
 
@@ -6904,8 +7492,11 @@ function Invoke-Restore {
             StatePath = $StatePath
         }
     }
-    Write-RollbackAudit -ActionName "restore" -Results $restoreResults
-    return $restoreResults
+        Write-RollbackAudit -ActionName "restore" -Results $restoreResults
+        return $restoreResults
+    } finally {
+        if ($enginePassLock) { $enginePassLock.Dispose() }
+    }
 }
 
 function Invoke-ForegroundRestore {
@@ -6952,7 +7543,7 @@ function Invoke-ForegroundRestore {
         if ($latest) { $statePathToUse = $latest.FullName }
     }
     if ($statePathToUse -and (Test-Path -LiteralPath $statePathToUse)) {
-        try { $state = Get-Content -LiteralPath $statePathToUse -Raw | ConvertFrom-Json } catch { $state = $null }
+        try { $state = Read-StateObject -Path $statePathToUse } catch { $state = $null }
     }
 
     $item = Find-StateProcessItem -State $state -Process $p -Path $path
@@ -6985,7 +7576,7 @@ function Invoke-ForegroundRestore {
         }
     } catch {
         $treeLine = "{0} action=foreground-restore-tree status=error pid={1} process={2} error={3}" -f (Get-Date).ToString("s"), $p.Id, $p.ProcessName, ($_.Exception.Message -replace "\s+", " ")
-        Add-Content -LiteralPath $LogPath -Value $treeLine -Encoding UTF8
+        [void](Write-OperationalLogLine -Line $treeLine)
     }
 
     if ($smartAutoProtect) {
@@ -6997,7 +7588,7 @@ function Invoke-ForegroundRestore {
     }
 
     $line = "{0} action=foreground-restore pid={1} process={2} status={3} tree={4} priority={5} io={6}" -f (Get-Date).ToString("s"), $p.Id, $p.ProcessName, ([string]$mainRestore.Status), $treeRestoreResults.Count, ([string]$mainRestore.PriorityRestore), ([string]$mainRestore.IoPriority)
-    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    [void](Write-OperationalLogLine -Line $line)
     if ($smartLearning) {
         Add-LearningWake -Process $p -Path $path
         $wakeProfile = $null
@@ -7005,14 +7596,14 @@ function Invoke-ForegroundRestore {
         if ($wakeKey -and $script:learningMap.ContainsKey($wakeKey)) { $wakeProfile = $script:learningMap[$wakeKey] }
         $wakeCount = if ($wakeProfile) { [int]$wakeProfile.WakeCount } else { 0 }
         $learnLine = "{0} action=learning event=wake process={1} wakes={2} fastWake={3}" -f (Get-Date).ToString("s"), $p.ProcessName, $wakeCount, ([string]($wakeCount -ge $learningFastWakeThreshold)).ToLowerInvariant()
-        Add-Content -LiteralPath $LogPath -Value $learnLine -Encoding UTF8
+        [void](Write-OperationalLogLine -Line $learnLine)
     }
     if ($behaviorEngine) {
         Add-BehaviorWake -Process $p -Path $path
         $behaviorWakeProfile = Get-BehaviorProfile -ProcessName $p.ProcessName -Path $path
         if ($behaviorWakeProfile) {
             $behaviorLine = "{0} action=behavior event=wake process={1} wakes={2} confidence={3} tier={4}" -f (Get-Date).ToString("s"), $p.ProcessName, ([int]$behaviorWakeProfile.WakeCount), ([int]$behaviorWakeProfile.Confidence), ([string]$behaviorWakeProfile.PreferredTier)
-            Add-Content -LiteralPath $LogPath -Value $behaviorLine -Encoding UTF8
+            [void](Write-OperationalLogLine -Line $behaviorLine)
         }
     }
 
@@ -7051,7 +7642,12 @@ switch ($Action) {
             $script:previewPassActive = $true
             $results = @(Invoke-ApplyOnce -SaveState:$false -PreviewMode:$true)
             Write-ApplySummaryLog -Results $results
-            Write-NapScore -Results $results -Path $previewPath -PreviewMode:$true
+            $script:previewOutputWriteActive = $true
+            try {
+                Write-NapScore -Results $results -Path $previewPath -PreviewMode:$true
+            } finally {
+                $script:previewOutputWriteActive = $false
+            }
             $script:previewPassActive = $false
             if (-not $Quiet) {
                 $results

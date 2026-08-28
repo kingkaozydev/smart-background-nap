@@ -17,6 +17,7 @@ using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Management;
 using Microsoft.Win32;
 #if NET9_0_OR_GREATER
 using System.Text.Json;
@@ -30,10 +31,10 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 #endif
 
-internal static class SmartBackgroundNap
+internal static partial class SmartBackgroundNap
 {
     private const string AppName = "Smart Background Nap";
-    private const string AppVersion = "0.7.2";
+    private const string AppVersion = "0.12.2";
     private const string CreatorLine = "Criado por KaozyKing | GitHub: kingkaozydev";
     private const string AutoTaskName = "SmartBackgroundNap";
     private const string TrayTaskName = "SmartBackgroundNapTray";
@@ -43,6 +44,10 @@ internal static class SmartBackgroundNap
     private const string CoreServiceDisplayName = "Smart SNAP Core Service";
     private const int CoreServiceLoopSeconds = 25;
     private const int CoreServiceStalePassSeconds = 150;
+    private const string MemoryStabilityGuardMode = "Shadow";
+    private const string SystemIntegrityGuardMode = "Shadow";
+    private const uint ProcessModeBackgroundBegin = 0x00100000;
+    private const uint ProcessModeBackgroundEnd = 0x00200000;
     private const int CoreProtocolVersion = 1;
     private const int CoreMinimumSupportedProtocolVersion = 1;
     private const string CorePipeName = "SmartNap.Core.v1";
@@ -50,6 +55,7 @@ internal static class SmartBackgroundNap
     private const int CorePipeMaxMessageBytes = 65536;
     private const int CorePipeConnectPollMilliseconds = 250;
     private const int CorePipeSubscribeHeartbeatSeconds = 10;
+    private const int CorePipeMaxConcurrentConnections = 4;
     private const int SessionAgentLoopMilliseconds = 2000;
     private const int SessionAgentStateMaxAgeSeconds = 12;
     private const string SessionAgentClientType = "sessionAgent";
@@ -59,6 +65,8 @@ internal static class SmartBackgroundNap
     private const string MutexName = "Local\\SmartBackgroundNap.SingleInstance";
     private const string ShowDashboardEventName = "Local\\SmartBackgroundNap.ShowDashboard";
     private const string ResourcePrefix = "SmartBackgroundNap.Resources.";
+    private const string FrontendResourcePrefix = "SmartBackgroundNap.UI/";
+    private const string FrontendBaseUrl = "https://app.smartnap.local/";
     private const string SmartNapGamePowerPlanGuid = "7a6f2f9d-88d3-4abf-8b5f-3f8f2f477501";
     private const string SmartNapLivePowerPlanGuid = "79b75b8e-1118-40a6-a9e6-72b72d760457";
     private const string BalancedPowerPlanGuid = "381b4222-f694-41f0-9685-ff5bb260df2e";
@@ -67,8 +75,18 @@ internal static class SmartBackgroundNap
     private const int EnergyIdleDefaultMinutes = 20;
     private const int EnergyIdleMinMinutes = 5;
     private const int EnergyIdleMaxMinutes = 240;
+    private const int AtomicWriteRetryCount = 8;
+    private const int AtomicWriteRetryDelayMilliseconds = 40;
+    private const int AtomicWriteLockTimeoutMilliseconds = 5000;
+    private const long OperationalLogMaxBytes = 8L * 1024L * 1024L;
+    private const int OperationalLogArchiveCount = 3;
+    private const int LogTailMaxBytes = 1024 * 1024;
 
     private static readonly object powerPlanCacheLock = new object();
+    private static readonly object atomicCleanupLock = new object();
+    private static readonly HashSet<string> atomicCleanupTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Encoding utf8NoBom = new UTF8Encoding(false);
+    private static readonly Lazy<Dictionary<string, byte[]>> modernFrontendResources = new Lazy<Dictionary<string, byte[]>>(LoadModernFrontendResources, true);
     private static PowerPlanSnapshot cachedPowerPlan;
     private static DateTime cachedPowerPlanAtUtc = DateTime.MinValue;
     private static string appRoot;
@@ -86,6 +104,7 @@ internal static class SmartBackgroundNap
     private static string uiSettingsPath;
     private static string learningSettingsPath;
     private static string uiLanguage;
+    private static string uiThemeMode;
     private static string outputsPath;
     private static string logPath;
     private static string scorePath;
@@ -104,6 +123,13 @@ internal static class SmartBackgroundNap
     private static string corePipeLastError = "";
     private static long corePipeRequestCount;
     private static long corePipeEventSequence;
+    private static int corePipeActiveConnections;
+    private static readonly object memoryStabilityLogLock = new object();
+    private static string memoryStabilityLastLogSignature = "";
+    private static readonly object systemIntegrityLogLock = new object();
+    private static string systemIntegrityLastLogSignature = "";
+    private static readonly object processBackgroundModeLock = new object();
+    private static bool processBackgroundModeEnabled;
     private static bool usingLooseRuntime;
     private static readonly object hardwareLock = new object();
     private static HardwareSnapshot hardwareSnapshotCache;
@@ -490,19 +516,21 @@ internal static class SmartBackgroundNap
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SmartBackgroundNap");
             Directory.CreateDirectory(dir);
-            File.WriteAllText(
+            AtomicWriteAllText(
                 Path.Combine(dir, "crash.log"),
                 DateTime.Now.ToString("s") + Environment.NewLine + ex.ToString(),
-                Encoding.UTF8);
+                Encoding.UTF8,
+                false);
         }
         catch
         {
             try
             {
-                File.WriteAllText(
+                AtomicWriteAllText(
                     Path.Combine(Path.GetTempPath(), "SmartBackgroundNap-crash.log"),
                     DateTime.Now.ToString("s") + Environment.NewLine + ex.ToString(),
-                    Encoding.UTF8);
+                    Encoding.UTF8,
+                    false);
             }
             catch
             {
@@ -558,6 +586,8 @@ internal static class SmartBackgroundNap
         uiSettingsPath = Path.Combine(appRoot, "ui-settings.json");
         learningSettingsPath = Path.Combine(appRoot, "smart-learning.settings.json");
         uiLanguage = LoadUiLanguage();
+        uiThemeMode = LoadUiThemeMode();
+        uiWindowMaterialMode = LoadUiWindowMaterialMode();
         outputsPath = Path.Combine(appRoot, "outputs");
         logPath = Path.Combine(outputsPath, "background-nap-auto.log");
         scorePath = Path.Combine(outputsPath, "background-nap-score-latest.json");
@@ -584,6 +614,11 @@ internal static class SmartBackgroundNap
     private static extern bool SetDllDirectory(string lpPathName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, int processId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -598,6 +633,15 @@ internal static class SmartBackgroundNap
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatusEx lpBuffer);
+
+    private const int LowMemoryResourceNotification = 0;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateMemoryResourceNotification(int notificationType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryMemoryResourceNotification(IntPtr resourceNotificationHandle, out bool resourceState);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
@@ -720,63 +764,7 @@ internal static class SmartBackgroundNap
         int maxMhz = registryMhz;
         List<RamModuleInfo> ramModules = new List<RamModuleInfo>();
 
-        try
-        {
-            string script = "$ErrorActionPreference='SilentlyContinue';" +
-                "Get-CimInstance Win32_Processor | Select-Object -First 1 | ForEach-Object { Write-Output ('CPUINFO=' + $_.NumberOfCores + '|' + $_.NumberOfLogicalProcessors + '|' + $_.MaxClockSpeed) };" +
-                "Get-CimInstance Win32_PhysicalMemory | ForEach-Object { Write-Output ('RAMDIMM=' + $_.Manufacturer + '|' + $_.PartNumber + '|' + $_.ConfiguredClockSpeed + '|' + $_.Capacity) };" +
-                "Get-CimInstance Win32_VideoController | Sort-Object AdapterRAM -Descending | Select-Object -First 1 | ForEach-Object { Write-Output ('GPU=' + $_.Name + '|' + $_.AdapterRAM + '|' + $_.DriverVersion + '|' + $_.CurrentHorizontalResolution + 'x' + $_.CurrentVerticalResolution + '@' + $_.CurrentRefreshRate) };" +
-                "Get-CimInstance Win32_OperatingSystem | Select-Object -First 1 | ForEach-Object { Write-Output ('OS=' + $_.Caption + '|' + $_.Version + '|' + $_.OSArchitecture) };";
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            RunResult result = RunHidden("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded, 7000);
-            string[] lines = result.Output.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string rawLine in lines)
-            {
-                string line = rawLine.Trim();
-                if (line.StartsWith("CPUINFO=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("CPUINFO=".Length).Split('|');
-                    if (parts.Length > 0) { cores = ParseInt(parts[0], cores); }
-                    if (parts.Length > 1) { threads = ParseInt(parts[1], threads); }
-                    if (parts.Length > 2) { maxMhz = ParseInt(parts[2], maxMhz); }
-                }
-                else if (line.StartsWith("RAMDIMM=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("RAMDIMM=".Length).Split('|');
-                    RamModuleInfo module = new RamModuleInfo();
-                    if (parts.Length > 0) { module.Manufacturer = CleanHardwareValue(parts[0]); }
-                    if (parts.Length > 1) { module.PartNumber = CleanHardwareValue(parts[1]); }
-                    if (parts.Length > 2) { module.SpeedMhz = ParseInt(parts[2], 0); }
-                    if (parts.Length > 3) { module.CapacityBytes = ParseUInt64(parts[3], 0); }
-                    ramModules.Add(module);
-                }
-                else if (line.StartsWith("GPU=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("GPU=".Length).Split('|');
-                    snapshot.Gpu = parts.Length > 0 ? CleanHardwareValue(parts[0]) : "";
-                    ulong adapterRam = parts.Length > 1 ? ParseUInt64(parts[1], 0) : 0;
-                    string driver = parts.Length > 2 ? CleanHardwareValue(parts[2]) : "";
-                    string display = parts.Length > 3 ? CleanHardwareValue(parts[3]) : "";
-                    ulong driverMemory = GetVideoMemoryBytes(snapshot.Gpu);
-                    if (driverMemory > adapterRam) { adapterRam = driverMemory; }
-                    snapshot.GpuDetail = BuildGpuDetail(snapshot.Gpu, adapterRam, driver, display);
-                }
-                else if (line.StartsWith("OS=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string[] parts = line.Substring("OS=".Length).Split('|');
-                    string caption = parts.Length > 0 ? CleanHardwareValue(parts[0]) : "";
-                    string version = parts.Length > 1 ? CleanHardwareValue(parts[1]) : "";
-                    string architecture = parts.Length > 2 ? CleanHardwareValue(parts[2]) : "";
-                    snapshot.Os = caption;
-                    if (!String.IsNullOrWhiteSpace(version)) { snapshot.Os += " " + version; }
-                    if (!String.IsNullOrWhiteSpace(architecture)) { snapshot.Os += " " + architecture; }
-                    snapshot.Os = CleanHardwareValue(snapshot.Os);
-                }
-            }
-        }
-        catch
-        {
-        }
+        ProbeHardwareSnapshotWithWmi(snapshot, ramModules, ref cores, ref threads, ref maxMhz);
 
         if (String.IsNullOrWhiteSpace(snapshot.Gpu))
         {
@@ -809,6 +797,212 @@ internal static class SmartBackgroundNap
         return snapshot;
     }
 
+    private static void ProbeHardwareSnapshotWithWmi(HardwareSnapshot snapshot, List<RamModuleInfo> ramModules, ref int cores, ref int threads, ref int maxMhz)
+    {
+        ProbeProcessorWithWmi(ref cores, ref threads, ref maxMhz);
+        ProbeMemoryModulesWithWmi(ramModules);
+        ProbeGpuWithWmi(snapshot);
+        ProbeOsWithWmi(snapshot);
+    }
+
+    private static void ProbeProcessorWithWmi(ref int cores, ref int threads, ref int maxMhz)
+    {
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        cores = ReadManagementInt(item, "NumberOfCores", cores);
+                        threads = ReadManagementInt(item, "NumberOfLogicalProcessors", threads);
+                        maxMhz = ReadManagementInt(item, "MaxClockSpeed", maxMhz);
+                    }
+                    break;
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ProbeMemoryModulesWithWmi(List<RamModuleInfo> ramModules)
+    {
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Manufacturer, PartNumber, ConfiguredClockSpeed, Capacity FROM Win32_PhysicalMemory"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        RamModuleInfo module = new RamModuleInfo();
+                        module.Manufacturer = CleanHardwareValue(ReadManagementString(item, "Manufacturer"));
+                        module.PartNumber = CleanHardwareValue(ReadManagementString(item, "PartNumber"));
+                        module.SpeedMhz = ReadManagementInt(item, "ConfiguredClockSpeed", 0);
+                        module.CapacityBytes = ReadManagementUInt64(item, "Capacity", 0);
+                        ramModules.Add(module);
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ProbeGpuWithWmi(HardwareSnapshot snapshot)
+    {
+        try
+        {
+            string bestName = "";
+            string bestDriver = "";
+            string bestDisplay = "";
+            ulong bestMemory = 0;
+
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Name, AdapterRAM, DriverVersion, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate FROM Win32_VideoController"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        string name = CleanHardwareValue(ReadManagementString(item, "Name"));
+                        ulong adapterRam = ReadManagementUInt64(item, "AdapterRAM", 0);
+                        if (String.IsNullOrWhiteSpace(name)) { continue; }
+                        if (String.IsNullOrWhiteSpace(bestName) || adapterRam >= bestMemory)
+                        {
+                            bestName = name;
+                            bestMemory = adapterRam;
+                            bestDriver = CleanHardwareValue(ReadManagementString(item, "DriverVersion"));
+                            bestDisplay = BuildWmiDisplayText(item);
+                        }
+                    }
+                }
+            }
+
+            if (!String.IsNullOrWhiteSpace(bestName))
+            {
+                snapshot.Gpu = bestName;
+                ulong driverMemory = GetVideoMemoryBytes(snapshot.Gpu);
+                if (driverMemory > bestMemory) { bestMemory = driverMemory; }
+                snapshot.GpuDetail = BuildGpuDetail(snapshot.Gpu, bestMemory, bestDriver, bestDisplay);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void ProbeOsWithWmi(HardwareSnapshot snapshot)
+    {
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT Caption, Version, OSArchitecture FROM Win32_OperatingSystem"))
+            using (ManagementObjectCollection results = searcher.Get())
+            {
+                foreach (ManagementObject item in results)
+                {
+                    using (item)
+                    {
+                        string caption = CleanHardwareValue(ReadManagementString(item, "Caption"));
+                        string version = CleanHardwareValue(ReadManagementString(item, "Version"));
+                        string architecture = CleanHardwareValue(ReadManagementString(item, "OSArchitecture"));
+                        snapshot.Os = caption;
+                        if (!String.IsNullOrWhiteSpace(version)) { snapshot.Os += " " + version; }
+                        if (!String.IsNullOrWhiteSpace(architecture)) { snapshot.Os += " " + architecture; }
+                        snapshot.Os = CleanHardwareValue(snapshot.Os);
+                    }
+                    break;
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static string BuildWmiDisplayText(ManagementBaseObject item)
+    {
+        string width = ReadManagementString(item, "CurrentHorizontalResolution");
+        string height = ReadManagementString(item, "CurrentVerticalResolution");
+        string refresh = ReadManagementString(item, "CurrentRefreshRate");
+        if (String.IsNullOrWhiteSpace(width) || String.IsNullOrWhiteSpace(height)) { return ""; }
+        string display = width.Trim() + "x" + height.Trim();
+        if (!String.IsNullOrWhiteSpace(refresh)) { display += "@" + refresh.Trim(); }
+        return CleanHardwareValue(display);
+    }
+
+    private static string ReadManagementString(ManagementBaseObject item, string propertyName)
+    {
+        try
+        {
+            object value = item[propertyName];
+            return value == null ? "" : Convert.ToString(value, CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static int ReadManagementInt(ManagementBaseObject item, string propertyName, int fallback)
+    {
+        try
+        {
+            object value = item[propertyName];
+            if (value == null) { return fallback; }
+            if (value is int) { return (int)value; }
+            if (value is uint) { return unchecked((int)(uint)value); }
+            if (value is short) { return (short)value; }
+            if (value is ushort) { return (ushort)value; }
+            if (value is long)
+            {
+                long parsed = (long)value;
+                return parsed >= Int32.MinValue && parsed <= Int32.MaxValue ? (int)parsed : fallback;
+            }
+            if (value is ulong)
+            {
+                ulong parsed = (ulong)value;
+                return parsed <= Int32.MaxValue ? (int)parsed : fallback;
+            }
+            return ParseInt(Convert.ToString(value, CultureInfo.InvariantCulture), fallback);
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    private static ulong ReadManagementUInt64(ManagementBaseObject item, string propertyName, ulong fallback)
+    {
+        try
+        {
+            object value = item[propertyName];
+            if (value == null) { return fallback; }
+            if (value is ulong) { return (ulong)value; }
+            if (value is long)
+            {
+                long parsed = (long)value;
+                return parsed >= 0 ? (ulong)parsed : fallback;
+            }
+            if (value is uint) { return (uint)value; }
+            if (value is int)
+            {
+                int parsed = (int)value;
+                return parsed >= 0 ? (ulong)parsed : fallback;
+            }
+            return ParseUInt64(Convert.ToString(value, CultureInfo.InvariantCulture), fallback);
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
     private static void ApplyMemoryToHardwareSnapshot(HardwareSnapshot snapshot, MemorySnapshot memory)
     {
         if (snapshot == null) { return; }
@@ -1248,18 +1442,54 @@ internal static class SmartBackgroundNap
 
     private static int ReadRegistryInt(string keyPath, string valueName)
     {
+        int value;
+        return TryReadRegistryIntValue(keyPath, valueName, out value) ? value : 0;
+    }
+
+    private static bool TryReadRegistryIntValue(string keyPath, string valueName, out int value)
+    {
+        value = 0;
         try
         {
             using (RegistryKey key = Registry.LocalMachine.OpenSubKey(keyPath))
             {
-                object value = key == null ? null : key.GetValue(valueName);
-                if (value is int) { return (int)value; }
-                return ParseInt(Convert.ToString(value, CultureInfo.InvariantCulture), 0);
+                object raw = key == null ? null : key.GetValue(valueName);
+                if (raw == null) { return false; }
+                if (raw is int) { value = (int)raw; return true; }
+                if (raw is long) { value = unchecked((int)(long)raw); return true; }
+                if (raw is uint) { value = unchecked((int)(uint)raw); return true; }
+                if (raw is string)
+                {
+                    int parsed;
+                    if (Int32.TryParse((string)raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                    {
+                        value = parsed;
+                        return true;
+                    }
+                }
+                value = ParseInt(Convert.ToString(raw, CultureInfo.InvariantCulture), 0);
+                return true;
             }
         }
         catch
         {
-            return 0;
+            value = 0;
+            return false;
+        }
+    }
+
+    private static bool RegistrySubKeyExists(string keyPath)
+    {
+        try
+        {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(keyPath))
+            {
+                return key != null;
+            }
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -1351,14 +1581,48 @@ internal static class SmartBackgroundNap
 
     private static void ApplyDarkWindowFrame(IntPtr hwnd)
     {
+        ApplyThemeWindowFrame(hwnd, uiThemeMode);
+    }
+
+    private const int DwmColorNone = unchecked((int)0xFFFFFFFE);
+
+    private static void ApplyThemeWindowFrame(IntPtr hwnd, string themeMode)
+    {
+        ApplyThemeWindowFrame(hwnd, themeMode, false);
+    }
+
+    private static void ApplyThemeWindowFrame(IntPtr hwnd, string themeMode, bool transient)
+    {
         if (hwnd == IntPtr.Zero) { return; }
-        int enabled = 1;
-        TryDwmSetWindowAttribute(hwnd, 20, enabled);
-        TryDwmSetWindowAttribute(hwnd, 19, enabled);
-        TryDwmSetWindowAttribute(hwnd, 35, ColorTranslator.ToWin32(Color.FromArgb(5, 9, 15)));
-        TryDwmSetWindowAttribute(hwnd, 36, ColorTranslator.ToWin32(Color.FromArgb(244, 247, 251)));
-        TryDwmSetWindowAttribute(hwnd, 34, ColorTranslator.ToWin32(Color.FromArgb(255, 166, 41)));
+        bool light = String.Equals(ResolveWindowThemeMode(themeMode), "light", StringComparison.OrdinalIgnoreCase);
+        int darkFrame = light ? 0 : 1;
+        TryDwmSetWindowAttribute(hwnd, 20, darkFrame);
+        TryDwmSetWindowAttribute(hwnd, 19, darkFrame);
+        TryDwmSetWindowAttribute(hwnd, 35, ColorTranslator.ToWin32(light ? Color.FromArgb(245, 245, 247) : Color.FromArgb(5, 5, 5)));
+        TryDwmSetWindowAttribute(hwnd, 36, ColorTranslator.ToWin32(light ? Color.FromArgb(29, 29, 31) : Color.FromArgb(245, 245, 247)));
+        TryDwmSetWindowAttribute(hwnd, 34, DwmColorNone);
+        WindowMaterialController.MaterialApplyResult materialResult = WindowMaterialController.Apply(hwnd, themeMode, transient ? "acrylic" : uiWindowMaterialMode, transient);
+        if (!transient) { RecordAppliedWindowMaterial(materialResult); }
         AllowWindowCapture(hwnd);
+    }
+
+    private static string ResolveWindowThemeMode(string themeMode)
+    {
+        string normalized = NormalizeUiThemeMode(themeMode);
+        if (String.Equals(normalized, "light", StringComparison.OrdinalIgnoreCase) || String.Equals(normalized, "dark", StringComparison.OrdinalIgnoreCase))
+        {
+            return normalized;
+        }
+
+        try
+        {
+            object value = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", null);
+            if (value is int && (int)value == 1) { return "light"; }
+        }
+        catch
+        {
+        }
+        return "dark";
     }
 
     private static void AllowWindowCapture(IntPtr hwnd)
@@ -1459,13 +1723,30 @@ internal static class SmartBackgroundNap
         return "";
     }
 
+    private static string NormalizeUiThemeMode(string value)
+    {
+        if (String.IsNullOrWhiteSpace(value)) { return "system"; }
+        string mode = value.Trim().ToLowerInvariant();
+        if (String.Equals(mode, "light", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(mode, "claro", StringComparison.OrdinalIgnoreCase))
+        {
+            return "light";
+        }
+        if (String.Equals(mode, "dark", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(mode, "escuro", StringComparison.OrdinalIgnoreCase))
+        {
+            return "dark";
+        }
+        return "system";
+    }
+
     private static bool TryReadJsonMapStrict(string path, out IDictionary<string, object> map)
     {
         map = null;
         try
         {
             if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return false; }
-            string json = File.ReadAllText(path, Encoding.UTF8);
+            string json = ReadAllTextShared(path, Encoding.UTF8);
             if (String.IsNullOrWhiteSpace(json)) { return false; }
             map = JsonCompat.DeserializeObject(json);
             return map != null;
@@ -1494,6 +1775,11 @@ internal static class SmartBackgroundNap
 
     private static void AtomicWriteAllText(string path, string content, Encoding encoding)
     {
+        AtomicWriteAllText(path, content, encoding, true);
+    }
+
+    private static void AtomicWriteAllText(string path, string content, Encoding encoding, bool keepLastGood)
+    {
         if (String.IsNullOrWhiteSpace(path)) { return; }
         string dir = Path.GetDirectoryName(path);
         if (!String.IsNullOrWhiteSpace(dir)) { Directory.CreateDirectory(dir); }
@@ -1501,39 +1787,161 @@ internal static class SmartBackgroundNap
         string tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
         string replaceBackup = path + ".replace-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
         string lastGood = path + ".lastgood";
-        bool moved = false;
 
         try
         {
-            DurableWriteAllText(tempPath, content ?? String.Empty, encoding ?? Encoding.UTF8);
-            if (File.Exists(path))
+            using (FileStream writeLock = AcquireExclusiveFileLock(path, AtomicWriteLockTimeoutMilliseconds))
             {
-                try
-                {
-                    File.Replace(tempPath, path, replaceBackup, true);
-                    moved = true;
-                }
-                catch
-                {
-                    File.Copy(tempPath, path, true);
-                    moved = true;
-                }
-            }
-            else
-            {
-                File.Move(tempPath, path);
-                moved = true;
-            }
+                CleanupStaleAtomicArtifacts(path);
+                DurableWriteAllText(tempPath, content ?? String.Empty, encoding ?? Encoding.UTF8);
+                ReplacePreparedFile(tempPath, path, replaceBackup);
 
-            if (moved && File.Exists(path))
-            {
-                try { DurableCopyFile(path, lastGood); } catch { }
+                if (keepLastGood && File.Exists(path))
+                {
+                    try { WriteAtomicLastGood(path, lastGood); } catch { }
+                }
+                else if (!keepLastGood)
+                {
+                    try { if (File.Exists(lastGood)) { File.Delete(lastGood); } } catch { }
+                }
             }
         }
         finally
         {
-            try { if (!moved && File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
+            try { if (File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
             try { if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); } } catch { }
+        }
+    }
+
+    private static string ReadAllTextShared(string path, Encoding encoding)
+    {
+        Encoding readerEncoding = encoding ?? Encoding.UTF8;
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (StreamReader reader = new StreamReader(stream, readerEncoding, true))
+        {
+            return reader.ReadToEnd();
+        }
+    }
+
+    private static FileStream AcquireExclusiveFileLock(string targetPath, int timeoutMilliseconds)
+    {
+        string lockPath = targetPath + ".lock";
+        string directory = Path.GetDirectoryName(lockPath);
+        if (!String.IsNullOrWhiteSpace(directory)) { Directory.CreateDirectory(directory); }
+
+        Stopwatch timer = Stopwatch.StartNew();
+        Exception lastError = null;
+        do
+        {
+            try
+            {
+                return new FileStream(
+                    lockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    1,
+                    FileOptions.DeleteOnClose);
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+
+            Thread.Sleep(AtomicWriteRetryDelayMilliseconds);
+        }
+        while (timer.ElapsedMilliseconds < Math.Max(1, timeoutMilliseconds));
+
+        throw new IOException("Timed out waiting for the Smart Nap file lock: " + targetPath, lastError);
+    }
+
+    private static void ReplacePreparedFile(string preparedPath, string targetPath, string replaceBackup)
+    {
+        Exception lastError = null;
+        for (int attempt = 0; attempt < AtomicWriteRetryCount; attempt++)
+        {
+            try
+            {
+                if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); }
+                if (File.Exists(targetPath))
+                {
+                    File.Replace(preparedPath, targetPath, replaceBackup, true);
+                }
+                else
+                {
+                    File.Move(preparedPath, targetPath);
+                }
+                return;
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+
+            if (!File.Exists(preparedPath) && File.Exists(targetPath)) { return; }
+            Thread.Sleep(AtomicWriteRetryDelayMilliseconds * (attempt + 1));
+        }
+
+        throw new IOException("Could not atomically replace Smart Nap state: " + targetPath, lastError);
+    }
+
+    private static void WriteAtomicLastGood(string sourcePath, string lastGoodPath)
+    {
+        string tempPath = lastGoodPath + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        string replaceBackup = lastGoodPath + ".replace-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        try
+        {
+            DurableCopyFile(sourcePath, tempPath);
+            ReplacePreparedFile(tempPath, lastGoodPath, replaceBackup);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
+            try { if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); } } catch { }
+        }
+    }
+
+    private static void CleanupStaleAtomicArtifacts(string targetPath)
+    {
+        string normalized;
+        try { normalized = Path.GetFullPath(targetPath); }
+        catch { normalized = targetPath; }
+
+        lock (atomicCleanupLock)
+        {
+            if (!atomicCleanupTargets.Add(normalized)) { return; }
+        }
+
+        try
+        {
+            string directory = Path.GetDirectoryName(normalized);
+            string fileName = Path.GetFileName(normalized);
+            if (String.IsNullOrWhiteSpace(directory) || String.IsNullOrWhiteSpace(fileName) || !Directory.Exists(directory)) { return; }
+            DateTime cutoff = DateTime.UtcNow.AddMinutes(-30);
+            foreach (string pattern in new[] { fileName + ".tmp-*", fileName + ".replace-*", fileName + ".lastgood.tmp-*", fileName + ".lastgood.replace-*" })
+            {
+                foreach (string artifact in Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(artifact) < cutoff) { File.Delete(artifact); }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -1556,6 +1964,35 @@ internal static class SmartBackgroundNap
         }
     }
 
+    private static void AtomicWriteAllBytes(string path, byte[] content)
+    {
+        if (String.IsNullOrWhiteSpace(path)) { return; }
+        string dir = Path.GetDirectoryName(path);
+        if (!String.IsNullOrWhiteSpace(dir)) { Directory.CreateDirectory(dir); }
+
+        string tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        string replaceBackup = path + ".replace-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        try
+        {
+            using (FileStream writeLock = AcquireExclusiveFileLock(path, AtomicWriteLockTimeoutMilliseconds))
+            {
+                CleanupStaleAtomicArtifacts(path);
+                byte[] payload = content ?? new byte[0];
+                using (FileStream stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.Read, 65536, FileOptions.WriteThrough))
+                {
+                    if (payload.Length > 0) { stream.Write(payload, 0, payload.Length); }
+                    stream.Flush(true);
+                }
+                ReplacePreparedFile(tempPath, path, replaceBackup);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
+            try { if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); } } catch { }
+        }
+    }
+
     private static void DurableCopyFile(string sourcePath, string targetPath)
     {
         string dir = Path.GetDirectoryName(targetPath);
@@ -1571,6 +2008,11 @@ internal static class SmartBackgroundNap
     private static void AtomicWriteJsonMap(string path, IDictionary<string, object> map)
     {
         AtomicWriteAllText(path, JsonCompat.SerializeObject(map ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)), Encoding.UTF8);
+    }
+
+    private static void AtomicWriteTransientJsonMap(string path, IDictionary<string, object> map)
+    {
+        AtomicWriteAllText(path, JsonCompat.SerializeObject(map ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)), Encoding.UTF8, false);
     }
 
     private static IDictionary<string, object> LoadUiSettings()
@@ -1616,6 +2058,21 @@ internal static class SmartBackgroundNap
         uiLanguage = normalized;
         IDictionary<string, object> settings = LoadUiSettings();
         settings["Language"] = normalized;
+        SaveUiSettings(settings);
+    }
+
+    private static string LoadUiThemeMode()
+    {
+        return NormalizeUiThemeMode(GetUiSettingString("ThemeMode"));
+    }
+
+    private static void SaveUiThemeMode(string themeMode)
+    {
+        string normalized = NormalizeUiThemeMode(themeMode);
+        uiThemeMode = normalized;
+        IDictionary<string, object> settings = LoadUiSettings();
+        settings["ThemeMode"] = normalized;
+        settings["ThemeModeChangedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
         SaveUiSettings(settings);
     }
 
@@ -1907,7 +2364,7 @@ internal static class SmartBackgroundNap
             settings["AdminSetupSource"] = source ?? "setup";
             SaveUiSettings(settings);
             SaveLocalAutoEngine(false);
-            RemoveStartupRegistry();
+            if (IsTaskInstalled(TrayTaskName)) { RemoveStartupRegistry(); }
             AppendOperationalLog("action=admin-setup status=completed source=" + SanitizeLogToken(source));
         }
         catch (Exception ex)
@@ -2013,7 +2470,7 @@ internal static class SmartBackgroundNap
         try
         {
             IDictionary<string, object> defaults = JsonCompat.DeserializeObject(defaultJson);
-            IDictionary<string, object> current = JsonCompat.DeserializeObject(File.ReadAllText(targetPath, Encoding.UTF8));
+            IDictionary<string, object> current = JsonCompat.DeserializeObject(ReadAllTextShared(targetPath, Encoding.UTF8));
             if (current == null || defaults == null)
             {
                 return;
@@ -2162,8 +2619,10 @@ internal static class SmartBackgroundNap
             if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return; }
             string dir = Path.GetDirectoryName(path);
             string name = Path.GetFileNameWithoutExtension(path);
-            string backup = Path.Combine(String.IsNullOrWhiteSpace(dir) ? appRoot : dir, name + ".broken-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
-            File.Copy(path, backup, true);
+            string backup = Path.Combine(
+                String.IsNullOrWhiteSpace(dir) ? appRoot : dir,
+                name + ".broken-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) + ".json");
+            DurableCopyFile(path, backup);
         }
         catch
         {
@@ -2275,7 +2734,7 @@ internal static class SmartBackgroundNap
                         if (same) { return; }
                     }
                 }
-                File.WriteAllBytes(targetPath, bytes);
+                AtomicWriteAllBytes(targetPath, bytes);
             }
         }
     }
@@ -2803,13 +3262,103 @@ internal static class SmartBackgroundNap
 
     private static void AppendOperationalLog(string text)
     {
+        AppendOperationalLogRaw(DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " " + (text ?? String.Empty));
+    }
+
+    private static void AppendOperationalLogRaw(string line)
+    {
         try
         {
             Directory.CreateDirectory(outputsPath);
-            File.AppendAllText(logPath, DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " " + text + Environment.NewLine, Encoding.UTF8);
+            using (FileStream writeLock = AcquireExclusiveFileLock(logPath, 2500))
+            {
+                RotateOperationalLogUnderLock();
+                byte[] payload = utf8NoBom.GetBytes((line ?? String.Empty).TrimEnd('\r', '\n') + Environment.NewLine);
+                using (FileStream stream = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    stream.Write(payload, 0, payload.Length);
+                    stream.Flush();
+                }
+            }
         }
         catch
         {
+        }
+    }
+
+    private static void RotateOperationalLogUnderLock()
+    {
+        try
+        {
+            if (String.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath)) { return; }
+            for (int archive = 1; archive <= OperationalLogArchiveCount; archive++)
+            {
+                CapOperationalLogFileUnderLock(logPath + "." + archive.ToString(CultureInfo.InvariantCulture));
+            }
+            if (new FileInfo(logPath).Length < OperationalLogMaxBytes) { return; }
+
+            for (int index = OperationalLogArchiveCount; index >= 1; index--)
+            {
+                string source = index == 1 ? logPath : logPath + "." + (index - 1).ToString(CultureInfo.InvariantCulture);
+                string destination = logPath + "." + index.ToString(CultureInfo.InvariantCulture);
+                if (File.Exists(destination)) { File.Delete(destination); }
+                if (File.Exists(source)) { File.Move(source, destination); }
+            }
+            CapOperationalLogFileUnderLock(logPath + ".1");
+        }
+        catch
+        {
+        }
+    }
+
+    private static void CapOperationalLogFileUnderLock(string path)
+    {
+        try
+        {
+            if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return; }
+            FileInfo info = new FileInfo(path);
+            if (info.Length <= OperationalLogMaxBytes) { return; }
+
+            byte[] tail = ReadFileTailBytes(path, OperationalLogMaxBytes);
+            if (tail.Length > 0) { AtomicWriteAllBytes(path, tail); }
+        }
+        catch
+        {
+        }
+    }
+
+    private static byte[] ReadFileTailBytes(string path, long maxBytes)
+    {
+        if (String.IsNullOrWhiteSpace(path) || maxBytes <= 0 || !File.Exists(path)) { return new byte[0]; }
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            int requested = (int)Math.Min(stream.Length, Math.Min(maxBytes, Int32.MaxValue));
+            if (requested <= 0) { return new byte[0]; }
+
+            long offset = Math.Max(0L, stream.Length - requested);
+            stream.Seek(offset, SeekOrigin.Begin);
+            byte[] buffer = new byte[requested];
+            int read = 0;
+            while (read < buffer.Length)
+            {
+                int chunk = stream.Read(buffer, read, buffer.Length - read);
+                if (chunk <= 0) { break; }
+                read += chunk;
+            }
+
+            int start = 0;
+            if (offset > 0)
+            {
+                while (start < read && buffer[start] != (byte)'\n') { start++; }
+                if (start < read) { start++; }
+                else { start = 0; }
+            }
+
+            int count = Math.Max(0, read - start);
+            if (start == 0 && count == buffer.Length) { return buffer; }
+            byte[] result = new byte[count];
+            if (count > 0) { Buffer.BlockCopy(buffer, start, result, 0, count); }
+            return result;
         }
     }
 
@@ -2877,7 +3426,7 @@ internal static class SmartBackgroundNap
 
     private static bool ArePrimaryScheduledTasksInstalled()
     {
-        return IsTaskInstalled(AutoTaskName) && IsTaskInstalled(TrayTaskName) && IsTaskInstalled(DashboardTaskName) && IsTaskInstalled(SessionAgentTaskName);
+        return IsTaskInstalled(AutoTaskName) && IsStartupInstalled() && IsTaskInstalled(DashboardTaskName) && IsTaskInstalled(SessionAgentTaskName);
     }
 
     private static bool TryDelegateInteractiveLaunchToElevatedTask()
@@ -2905,7 +3454,7 @@ internal static class SmartBackgroundNap
         if (ArePrimaryScheduledTasksInstalled() && IsCoreServiceInstalled() && IsCoreServiceRunning())
         {
             SaveLocalAutoEngine(false);
-            RemoveStartupRegistry();
+            if (IsTaskInstalled(TrayTaskName)) { RemoveStartupRegistry(); }
             return new RunResult(0, "Elevated task base is ready.");
         }
         if (IsCurrentProcessElevated())
@@ -3218,7 +3767,7 @@ internal static class SmartBackgroundNap
 
         SaveUiFlag("SessionAgentEnabled", true);
         RunResult start = RunHidden("schtasks.exe", "/Run /TN " + Quote(SessionAgentTaskName), 10000);
-        AppendOperationalLog("action=session-agent-install status=OK startExitCode=" + start.ExitCode.ToString(CultureInfo.InvariantCulture) + " detail=" + ShortTaskError(start.Output));
+        AppendOperationalLog("action=session-agent-install status=OK startExitCode=" + start.ExitCode.ToString(CultureInfo.InvariantCulture) + (start.ExitCode == 0 ? "" : " detail=" + ShortTaskError(start.Output)));
         return new RunResult(0, "Session Agent installed for user logon.");
     }
 
@@ -3371,19 +3920,31 @@ internal static class SmartBackgroundNap
         ServiceControllerStatus serviceStatus;
         bool installed = TryGetCoreServiceStatus(out serviceStatus) || query.ExitCode == 0;
         bool running = installed && serviceStatus == ServiceControllerStatus.Running;
-        int scoreAgeSeconds = GetFileAgeSeconds(scorePath);
-        bool telemetryStale = scoreAgeSeconds < 0 || scoreAgeSeconds > CoreServiceStalePassSeconds;
-        string health = ClassifyCoreServiceHealth(installed ? (running ? "Running" : "Installed") : "NotInstalled", "Status", query.ExitCode, installed, running, IsTaskInstalled(AutoTaskName), telemetryStale, false);
+        CoreServiceSnapshot snapshot = LoadCoreServiceSnapshot();
+        int scoreAgeSeconds = snapshot.Available ? snapshot.ScoreAgeSeconds : GetFileAgeSeconds(scorePath);
+        bool telemetryStale = snapshot.Available ? snapshot.TelemetryStale : (scoreAgeSeconds < 0 || scoreAgeSeconds > CoreServiceStalePassSeconds);
+        string health = snapshot.Available && !String.IsNullOrWhiteSpace(snapshot.Health)
+            ? snapshot.Health
+            : ClassifyCoreServiceHealth(installed ? (running ? "Running" : "Installed") : "NotInstalled", "Status", query.ExitCode, installed, running, IsTaskInstalled(AutoTaskName), telemetryStale, false);
         IDictionary<string, object> state = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         state["AppVersion"] = AppVersion;
         state["ServiceName"] = CoreServiceName;
         state["DisplayName"] = CoreServiceDisplayName;
-        state["ProtocolVersion"] = CoreProtocolVersion;
-        state["MinimumSupportedProtocolVersion"] = CoreMinimumSupportedProtocolVersion;
-        state["PipeName"] = CorePipeName;
-        state["ContextProvider"] = "SessionAgentV1+" + CoreContextProviderLegacyBridge;
+        state["ProtocolVersion"] = snapshot.ProtocolVersion <= 0 ? CoreProtocolVersion : snapshot.ProtocolVersion;
+        state["MinimumSupportedProtocolVersion"] = snapshot.MinimumSupportedProtocolVersion <= 0 ? CoreMinimumSupportedProtocolVersion : snapshot.MinimumSupportedProtocolVersion;
+        state["PipeName"] = String.IsNullOrWhiteSpace(snapshot.PipeName) ? CorePipeName : snapshot.PipeName;
+        state["ContextProvider"] = String.IsNullOrWhiteSpace(snapshot.ContextProvider) ? "SessionAgentV1+" + CoreContextProviderLegacyBridge : snapshot.ContextProvider;
         state["Capabilities"] = BuildCoreServiceCapabilities();
         IDictionary<string, object> ipcStatus = BuildCorePipeStatePayload();
+        if (snapshot.Available)
+        {
+            ipcStatus["Listening"] = snapshot.IpcListening;
+            ipcStatus["SecureAcl"] = snapshot.IpcSecureAcl;
+            ipcStatus["HeartbeatAt"] = snapshot.IpcHeartbeatAt ?? "";
+            ipcStatus["LastClientAt"] = snapshot.IpcLastClientAt ?? "";
+            ipcStatus["LastCommand"] = snapshot.IpcLastCommand ?? "";
+            ipcStatus["LastError"] = snapshot.IpcLastError ?? "";
+        }
         state["Ipc"] = ipcStatus;
         state["IpcListening"] = ReadMapBool(ipcStatus, "Listening");
         state["IpcSecureAcl"] = ReadMapBool(ipcStatus, "SecureAcl");
@@ -3391,17 +3952,23 @@ internal static class SmartBackgroundNap
         state["IpcLastClientAt"] = ReadMapString(ipcStatus, "LastClientAt");
         state["IpcLastCommand"] = ReadMapString(ipcStatus, "LastCommand");
         state["IpcLastError"] = ReadMapString(ipcStatus, "LastError");
-        state["Installed"] = installed;
-        state["Running"] = running;
-        state["Status"] = installed ? GetCoreServiceStatusText() : "not installed";
+        state["Installed"] = installed || snapshot.Installed;
+        state["Running"] = running || snapshot.Running;
+        state["Status"] = snapshot.Available && !String.IsNullOrWhiteSpace(snapshot.Status) ? snapshot.Status : (installed ? GetCoreServiceStatusText() : "not installed");
+        state["Action"] = snapshot.Action ?? "Status";
         state["Health"] = health;
-        state["Summary"] = BuildCoreServiceSummary(health, "Status", IsTaskInstalled(AutoTaskName), telemetryStale, false, scoreAgeSeconds);
-        state["NeedsAttention"] = IsCoreServiceAttentionHealth(health);
-        state["AutoTaskInstalled"] = IsTaskInstalled(AutoTaskName);
+        state["Summary"] = snapshot.Available && !String.IsNullOrWhiteSpace(snapshot.Summary) ? snapshot.Summary : BuildCoreServiceSummary(health, "Status", IsTaskInstalled(AutoTaskName), telemetryStale, false, scoreAgeSeconds);
+        state["Detail"] = snapshot.Detail ?? "";
+        state["NeedsAttention"] = snapshot.Available ? snapshot.NeedsAttention : IsCoreServiceAttentionHealth(health);
+        state["AutoTaskInstalled"] = snapshot.Available ? snapshot.AutoTaskInstalled : IsTaskInstalled(AutoTaskName);
         state["SessionAgentTaskInstalled"] = IsTaskInstalled(SessionAgentTaskName);
-        state["TelemetryFresh"] = !telemetryStale;
+        state["TelemetryFresh"] = snapshot.Available ? snapshot.TelemetryFresh : !telemetryStale;
         state["TelemetryStale"] = telemetryStale;
         state["ScoreAgeSeconds"] = scoreAgeSeconds;
+        state["StateAgeSeconds"] = snapshot.StateAgeSeconds;
+        state["UpdatedAt"] = snapshot.UpdatedAt ?? "";
+        state["MemoryStability"] = BuildMemoryStabilityPayload(snapshot);
+        state["SystemIntegrity"] = BuildSystemIntegrityPayload(snapshot);
         SessionAgentSnapshot sessionAgent = LoadSessionAgentSnapshot();
         state["SessionAgent"] = BuildSessionAgentPayload(sessionAgent);
         state["SessionContext"] = BuildSessionContextPayload(sessionAgent);
@@ -3409,11 +3976,11 @@ internal static class SmartBackgroundNap
         state["StatePath"] = coreServiceStatePath;
         state["SessionAgentStatePath"] = sessionAgentStatePath;
         state["CheckedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-        if (!String.IsNullOrWhiteSpace(query.Output))
+        state["ServiceQueryExitCode"] = query.ExitCode;
+        if (query.ExitCode != 0 && !String.IsNullOrWhiteSpace(query.Output))
         {
-            state["RawStatus"] = ShortTaskError(query.Output);
+            state["ServiceQueryDetail"] = ShortTaskError(query.Output);
         }
-        WriteCoreServiceState(installed ? (running ? "Running" : "Installed") : "NotInstalled", "Status", query, IsTaskInstalled(AutoTaskName), false, scoreAgeSeconds, CoreServiceStalePassSeconds);
         Console.WriteLine(JsonCompat.SerializeObject(state));
         return new RunResult(0, JsonCompat.SerializeObject(state));
     }
@@ -3462,7 +4029,6 @@ internal static class SmartBackgroundNap
             RunResult start = StartCoreService(false);
             SaveUiFlag("CoreServiceEnabled", true);
             bool running = IsCoreServiceRunning();
-            WriteCoreServiceState(running ? "Running" : "Installed", "Install", start, IsTaskInstalled(AutoTaskName), false, GetFileAgeSeconds(scorePath), CoreServiceStalePassSeconds);
             AppendOperationalLog("action=core-service-install status=OK running=" + running.ToString().ToLowerInvariant());
             return start.ExitCode == 0 || running
                 ? new RunResult(0, "Core service installed.")
@@ -3544,8 +4110,12 @@ internal static class SmartBackgroundNap
 
         RunResult result = RunHidden("sc.exe", "start " + CoreServiceName, 30000);
         bool running = IsCoreServiceRunning();
-        WriteCoreServiceState(running ? "Running" : "StartPending", "Start", result, IsTaskInstalled(AutoTaskName), false, GetFileAgeSeconds(scorePath), CoreServiceStalePassSeconds);
-        return result.ExitCode == 0 || running ? new RunResult(0, "Core service started.") : result;
+        if (result.ExitCode != 0 && !running)
+        {
+            WriteCoreServiceState("StartPending", "Start", result, IsTaskInstalled(AutoTaskName), false, GetFileAgeSeconds(scorePath), CoreServiceStalePassSeconds);
+            return result;
+        }
+        return new RunResult(0, "Core service started.");
     }
 
     private static RunResult StopCoreService()
@@ -3654,6 +4224,62 @@ internal static class SmartBackgroundNap
         public string IpcLastClientAt;
         public string IpcLastCommand;
         public string IpcLastError;
+        public bool MemoryStabilityAvailable;
+        public bool MemoryStabilityRelevant;
+        public string MemoryStabilityMode;
+        public string MemoryStabilityState;
+        public string MemoryStabilitySummary;
+        public string MemoryStabilityDetail;
+        public int MemoryStabilityMemoryLoad;
+        public double MemoryStabilityAvailablePhysicalMB;
+        public double MemoryStabilityTotalPhysicalMB;
+        public double MemoryStabilityCommitUsedMB;
+        public double MemoryStabilityCommitLimitMB;
+        public double MemoryStabilityCommitHeadroomMB;
+        public int MemoryStabilityCommitHeadroomPercent;
+        public string MemoryStabilityPagefileStatus;
+        public bool MemoryStabilityPagefileLimited;
+        public bool MemoryStabilityLowMemorySignal;
+        public bool MemoryStabilityBrowserBurstRecommended;
+        public string MemoryStabilityTopProcess;
+        public int MemoryStabilityTopProcessPid;
+        public double MemoryStabilityTopProcessPrivateMB;
+        public double MemoryStabilityTopProcessWorkingSetMB;
+        public int MemoryStabilityBrowserProcessCount;
+        public double MemoryStabilityBrowserPrivateMB;
+        public double MemoryStabilityBrowserWorkingSetMB;
+        public string MemoryStabilityBrowserBurstState;
+        public int MemoryStabilityHeavyRecentProcessCount;
+        public List<string> MemoryStabilitySignals;
+        public bool SystemIntegrityAvailable;
+        public bool SystemIntegrityRelevant;
+        public string SystemIntegrityMode;
+        public string SystemIntegrityState;
+        public string SystemIntegritySummary;
+        public string SystemIntegrityDetail;
+        public bool SystemIntegrityBackupAvailable;
+        public bool SystemIntegrityMmcssServiceRunning;
+        public string SystemIntegrityMmcssServiceStatus;
+        public int SystemIntegritySystemResponsiveness;
+        public string SystemIntegritySystemResponsivenessState;
+        public string SystemIntegritySystemResponsivenessDetail;
+        public bool SystemIntegrityHybridCpuDetected;
+        public int SystemIntegrityLogicalProcessorCount;
+        public string SystemIntegrityHybridSchedulerState;
+        public string SystemIntegrityHybridSchedulerDetail;
+        public bool SystemIntegritySelfThrottleEligible;
+        public string SystemIntegritySelfThrottleState;
+        public string SystemIntegritySelfThrottleDetail;
+        public int SystemIntegrityIssueCount;
+        public int SystemIntegrityRecommendationCount;
+        public int SystemIntegritySafeRecommendationCount;
+        public int SystemIntegrityOptionalRecommendationCount;
+        public int SystemIntegrityExperimentalRecommendationCount;
+        public int SystemIntegrityRestartRecommendationCount;
+        public int SystemIntegrityApplyBlockedRecommendationCount;
+        public List<Dictionary<string, object>> SystemIntegrityRecommendations;
+        public List<string> SystemIntegritySignals;
+        public List<string> SystemIntegrityIssues;
     }
 
     private sealed class SessionAgentSnapshot
@@ -3689,6 +4315,113 @@ internal static class SmartBackgroundNap
         public string CorePublishStatus;
     }
 
+    private sealed class MemoryStabilityProcessSample
+    {
+        public string Name;
+        public int Pid;
+        public double WorkingSetMB;
+        public double PrivateBytesMB;
+        public int AgeSeconds;
+        public bool Browser;
+        public bool Foreground;
+    }
+
+    private sealed class MemoryStabilitySnapshot
+    {
+        public bool Available;
+        public bool Relevant;
+        public string Mode;
+        public string State;
+        public string Summary;
+        public string Detail;
+        public int MemoryLoad;
+        public double AvailablePhysicalMB;
+        public double TotalPhysicalMB;
+        public double CommitUsedMB;
+        public double CommitLimitMB;
+        public double CommitHeadroomMB;
+        public int CommitHeadroomPercent;
+        public string PagefileStatus;
+        public bool PagefileLimited;
+        public bool LowMemorySignal;
+        public bool BrowserBurstRecommended;
+        public string TopProcess;
+        public int TopProcessPid;
+        public double TopProcessPrivateMB;
+        public double TopProcessWorkingSetMB;
+        public int BrowserProcessCount;
+        public double BrowserPrivateMB;
+        public double BrowserWorkingSetMB;
+        public string BrowserBurstState;
+        public int HeavyRecentProcessCount;
+        public List<string> Signals = new List<string>();
+        public List<MemoryStabilityProcessSample> TopConsumers = new List<MemoryStabilityProcessSample>();
+    }
+
+    private sealed class SystemIntegritySnapshot
+    {
+        public bool Available;
+        public bool Relevant;
+        public string Mode;
+        public string State;
+        public string Summary;
+        public string Detail;
+        public bool BackupAvailable;
+        public bool MmcssServiceRunning;
+        public string MmcssServiceStatus;
+        public int SystemResponsiveness = -1;
+        public string SystemResponsivenessState;
+        public string SystemResponsivenessDetail;
+        public bool HybridCpuDetected;
+        public int LogicalProcessorCount;
+        public string HybridSchedulerState;
+        public string HybridSchedulerDetail;
+        public bool SelfThrottleEligible;
+        public string SelfThrottleState;
+        public string SelfThrottleDetail;
+        public int IssueCount;
+        public int RecommendationCount;
+        public int SafeRecommendationCount;
+        public int OptionalRecommendationCount;
+        public int ExperimentalRecommendationCount;
+        public int RestartRecommendationCount;
+        public int ApplyBlockedRecommendationCount;
+        public List<string> Signals = new List<string>();
+        public List<string> Issues = new List<string>();
+        public List<SystemOptimizationRecommendation> Recommendations = new List<SystemOptimizationRecommendation>();
+    }
+
+    private sealed class SystemOptimizationRecommendation
+    {
+        public string Id;
+        public string Tier;
+        public string Title;
+        public string Summary;
+        public string Category;
+        public string Reason;
+        public string Compatibility;
+        public string Risk;
+        public string Impact;
+        public string Restart;
+        public string Backup;
+        public string CurrentValue;
+        public string RecommendedValue;
+        public string SafetyGate;
+        public string ActionKind = "";
+        public string Source;
+        public string Documentation;
+        public bool SelectedByDefault;
+        public bool CanApply;
+        public bool RequiresAdmin;
+        public bool RequiresRestart;
+        public bool RequiresSignOut = false;
+        public bool RequiresGameClosed = false;
+        public bool BackupRequired;
+        public bool Reversible;
+        public bool Experimental;
+        public List<string> Details = new List<string>();
+    }
+
     private static string ReadMapString(IDictionary<string, object> map, string key)
     {
         object value;
@@ -3705,6 +4438,18 @@ internal static class SmartBackgroundNap
         {
             int parsed;
             return Int32.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) ? parsed : 0;
+        }
+    }
+
+    private static double ReadMapDouble(IDictionary<string, object> map, string key)
+    {
+        object value;
+        if (map == null || !map.TryGetValue(key, out value) || value == null) { return 0; }
+        try { return Convert.ToDouble(value, CultureInfo.InvariantCulture); }
+        catch
+        {
+            double parsed;
+            return Double.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed) ? parsed : 0;
         }
     }
 
@@ -3745,6 +4490,27 @@ internal static class SmartBackgroundNap
         {
             string itemText = Convert.ToString(item, CultureInfo.InvariantCulture);
             if (!String.IsNullOrWhiteSpace(itemText)) { result.Add(itemText); }
+        }
+        return result;
+    }
+
+    private static List<Dictionary<string, object>> ReadMapDictionaryList(IDictionary<string, object> map, string key)
+    {
+        List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
+        object value;
+        if (map == null || !map.TryGetValue(key, out value) || value == null) { return result; }
+        System.Collections.IEnumerable items = value as System.Collections.IEnumerable;
+        if (items == null || value is string) { return result; }
+        foreach (object item in items)
+        {
+            IDictionary<string, object> typed = item as IDictionary<string, object>;
+            if (typed == null) { continue; }
+            Dictionary<string, object> copy = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, object> pair in typed)
+            {
+                copy[pair.Key] = pair.Value;
+            }
+            result.Add(copy);
         }
         return result;
     }
@@ -3802,6 +4568,1163 @@ internal static class SmartBackgroundNap
         return "Core service needs attention.";
     }
 
+    private static double MemoryStabilityBytesToMb(ulong bytes)
+    {
+        return bytes == 0 ? 0 : Math.Round(bytes / 1048576.0, 1);
+    }
+
+    private static double MemoryStabilityBytesToMb(long bytes)
+    {
+        return bytes <= 0 ? 0 : Math.Round(bytes / 1048576.0, 1);
+    }
+
+    private static int MemoryStabilityPercent(double part, double total)
+    {
+        if (total <= 0 || Double.IsNaN(total) || Double.IsInfinity(total)) { return 0; }
+        double value = (part / total) * 100.0;
+        if (Double.IsNaN(value) || Double.IsInfinity(value)) { return 0; }
+        return Math.Max(0, Math.Min(100, (int)Math.Round(value)));
+    }
+
+    private static bool TryQueryLowMemoryNotification(out bool lowMemory)
+    {
+        lowMemory = false;
+        IntPtr handle = IntPtr.Zero;
+        try
+        {
+            handle = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1)) { return false; }
+            bool resourceState;
+            if (!QueryMemoryResourceNotification(handle, out resourceState)) { return false; }
+            lowMemory = resourceState;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (handle != IntPtr.Zero && handle != new IntPtr(-1))
+            {
+                try { CloseHandle(handle); } catch { }
+            }
+        }
+    }
+
+    private static string CleanMemoryStabilityProcessName(string value)
+    {
+        string name = (value ?? "").Trim();
+        if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) { name = name.Substring(0, name.Length - 4); }
+        return name;
+    }
+
+    private static bool IsMemoryStabilitySmartNapProcessName(string processName)
+    {
+        string name = CleanMemoryStabilityProcessName(processName);
+        return StringEqualsAny(name, new string[] { "SmartBackgroundNap", "SmartBackgroundNapTray", "SmartBackgroundNapDashboard", "SmartSNAPCoreService" }) ||
+            name.IndexOf("SmartBackgroundNap", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            name.IndexOf("Smart SNAP", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private static bool IsMemoryStabilityBrowserProcess(string processName)
+    {
+        return StringEqualsAny(processName, new string[] { "chrome", "msedge", "firefox", "zen", "brave", "opera", "vivaldi", "librewolf", "waterfox", "floorp", "arc", "tor", "msedgewebview2" });
+    }
+
+    private static bool IsMemoryStabilityGamingContext(SessionAgentSnapshot sessionAgent)
+    {
+        if (sessionAgent == null) { return false; }
+        if (sessionAgent.ForegroundIsGame) { return true; }
+        string context = (sessionAgent.Context ?? "").Trim();
+        return context.Equals("Gaming", StringComparison.OrdinalIgnoreCase) ||
+            context.Equals("Competitive", StringComparison.OrdinalIgnoreCase) ||
+            context.Equals("Game", StringComparison.OrdinalIgnoreCase) ||
+            context.Equals("Jogos", StringComparison.OrdinalIgnoreCase) ||
+            context.Equals("Jogo", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<MemoryStabilityProcessSample> SampleMemoryStabilityProcesses(SessionAgentSnapshot sessionAgent)
+    {
+        List<MemoryStabilityProcessSample> samples = new List<MemoryStabilityProcessSample>();
+        int currentPid = 0;
+        try { currentPid = Process.GetCurrentProcess().Id; } catch { }
+
+        Process[] processes;
+        try { processes = Process.GetProcesses(); }
+        catch { return samples; }
+
+        foreach (Process process in processes)
+        {
+            try
+            {
+                int pid = 0;
+                try { pid = process.Id; } catch { }
+                if (pid <= 0 || pid == currentPid) { continue; }
+                string name = CleanMemoryStabilityProcessName(process.ProcessName);
+                if (String.IsNullOrWhiteSpace(name) || IsMemoryStabilitySmartNapProcessName(name)) { continue; }
+
+                long workingSetBytes = 0;
+                long privateBytes = 0;
+                try { workingSetBytes = process.WorkingSet64; } catch { }
+                try { privateBytes = process.PrivateMemorySize64; } catch { }
+                double workingSetMB = MemoryStabilityBytesToMb(workingSetBytes);
+                double privateMB = MemoryStabilityBytesToMb(privateBytes);
+                bool browser = IsMemoryStabilityBrowserProcess(name);
+                bool foreground = sessionAgent != null && pid == sessionAgent.ForegroundPid;
+                double observedMB = Math.Max(workingSetMB, privateMB);
+                if (observedMB < 96 && !browser && !foreground) { continue; }
+
+                int ageSeconds = -1;
+                try
+                {
+                    DateTime started = process.StartTime;
+                    double age = (DateTime.Now - started).TotalSeconds;
+                    if (!Double.IsNaN(age) && !Double.IsInfinity(age)) { ageSeconds = Math.Max(0, (int)Math.Round(age)); }
+                }
+                catch
+                {
+                }
+
+                samples.Add(new MemoryStabilityProcessSample
+                {
+                    Name = name,
+                    Pid = pid,
+                    WorkingSetMB = workingSetMB,
+                    PrivateBytesMB = privateMB,
+                    AgeSeconds = ageSeconds,
+                    Browser = browser,
+                    Foreground = foreground
+                });
+            }
+            catch
+            {
+            }
+            finally
+            {
+                try { process.Dispose(); } catch { }
+            }
+        }
+
+        return samples
+            .OrderByDescending(item => Math.Max(item.PrivateBytesMB, item.WorkingSetMB))
+            .Take(8)
+            .ToList();
+    }
+
+    private static MemoryStabilitySnapshot BuildMemoryStabilitySnapshot(SessionAgentSnapshot sessionAgent, string source)
+    {
+        MemoryStabilitySnapshot snapshot = new MemoryStabilitySnapshot();
+        snapshot.Available = true;
+        snapshot.Mode = MemoryStabilityGuardMode;
+        snapshot.State = "Normal";
+        snapshot.Summary = "Memória estável";
+        snapshot.Detail = "Modo shadow: diagnóstico ativo; sem trim global, sem alteração de pagefile.";
+        snapshot.PagefileStatus = "Indisponível";
+        snapshot.BrowserBurstState = "Normal";
+
+        try
+        {
+            MemorySnapshot memory = GetMemorySnapshot();
+            snapshot.TotalPhysicalMB = MemoryStabilityBytesToMb(memory.TotalPhysical);
+            snapshot.AvailablePhysicalMB = MemoryStabilityBytesToMb(memory.AvailablePhysical);
+            snapshot.CommitLimitMB = MemoryStabilityBytesToMb(memory.TotalPageFile);
+            snapshot.CommitHeadroomMB = MemoryStabilityBytesToMb(memory.AvailablePageFile);
+            snapshot.CommitUsedMB = Math.Max(0, Math.Round(snapshot.CommitLimitMB - snapshot.CommitHeadroomMB, 1));
+            snapshot.CommitHeadroomPercent = MemoryStabilityPercent(snapshot.CommitHeadroomMB, snapshot.CommitLimitMB);
+            snapshot.MemoryLoad = memory.MemoryLoad;
+
+            if (memory.TotalPhysical <= 0 || memory.TotalPageFile <= 0)
+            {
+                snapshot.Available = false;
+                snapshot.Relevant = false;
+                snapshot.State = "DiagnosticRequired";
+                snapshot.Summary = "Memória não analisada";
+                snapshot.Detail = "O Windows não retornou um snapshot completo de memória para o guard.";
+                snapshot.Signals.Add("Snapshot de memória indisponível.");
+                return snapshot;
+            }
+
+            bool lowMemory;
+            snapshot.LowMemorySignal = TryQueryLowMemoryNotification(out lowMemory) && lowMemory;
+
+            double configuredPagefileMB = Math.Max(0, snapshot.CommitLimitMB - snapshot.TotalPhysicalMB);
+            if (configuredPagefileMB <= 0)
+            {
+                snapshot.PagefileStatus = "Não identificado";
+            }
+            else if (configuredPagefileMB < Math.Min(1024, snapshot.TotalPhysicalMB * 0.10))
+            {
+                snapshot.PagefileStatus = "Limitado";
+                snapshot.PagefileLimited = true;
+            }
+            else if (snapshot.CommitHeadroomPercent > 0 && snapshot.CommitHeadroomPercent <= 12)
+            {
+                snapshot.PagefileStatus = "Baixo headroom";
+            }
+            else
+            {
+                snapshot.PagefileStatus = "Saudável";
+            }
+
+            snapshot.TopConsumers = SampleMemoryStabilityProcesses(sessionAgent);
+            MemoryStabilityProcessSample top = snapshot.TopConsumers.Count > 0 ? snapshot.TopConsumers[0] : null;
+            if (top != null)
+            {
+                snapshot.TopProcess = top.Name;
+                snapshot.TopProcessPid = top.Pid;
+                snapshot.TopProcessPrivateMB = top.PrivateBytesMB;
+                snapshot.TopProcessWorkingSetMB = top.WorkingSetMB;
+            }
+
+            List<MemoryStabilityProcessSample> browsers = snapshot.TopConsumers.Where(item => item.Browser).ToList();
+            snapshot.BrowserProcessCount = browsers.Count;
+            snapshot.BrowserPrivateMB = Math.Round(browsers.Sum(item => item.PrivateBytesMB), 1);
+            snapshot.BrowserWorkingSetMB = Math.Round(browsers.Sum(item => item.WorkingSetMB), 1);
+            snapshot.HeavyRecentProcessCount = snapshot.TopConsumers.Count(item => item.AgeSeconds >= 0 && item.AgeSeconds <= 90 && Math.Max(item.PrivateBytesMB, item.WorkingSetMB) >= 384);
+
+            bool gamingContext = IsMemoryStabilityGamingContext(sessionAgent);
+            bool browserPressure = snapshot.BrowserProcessCount >= 2 && Math.Max(snapshot.BrowserPrivateMB, snapshot.BrowserWorkingSetMB) >= 1024;
+            bool pressureSignal = snapshot.MemoryLoad >= 70 || snapshot.CommitHeadroomPercent <= 20 || snapshot.AvailablePhysicalMB <= 2048;
+            snapshot.BrowserBurstRecommended = gamingContext && browserPressure && pressureSignal;
+            if (snapshot.BrowserBurstRecommended)
+            {
+                snapshot.BrowserBurstState = "Browser burst em observação";
+            }
+            else if (browserPressure)
+            {
+                snapshot.BrowserBurstState = "Navegador pesado observado";
+            }
+
+            int ramHeadroomPercent = MemoryStabilityPercent(snapshot.AvailablePhysicalMB, snapshot.TotalPhysicalMB);
+            bool critical = snapshot.LowMemorySignal || snapshot.MemoryLoad >= 92 || ramHeadroomPercent <= 6 || snapshot.CommitHeadroomPercent <= 6 || (snapshot.PagefileLimited && snapshot.CommitHeadroomPercent <= 15);
+            bool high = snapshot.MemoryLoad >= 84 || ramHeadroomPercent <= 12 || snapshot.CommitHeadroomPercent <= 12;
+            bool observing = snapshot.MemoryLoad >= 72 || ramHeadroomPercent <= 20 || snapshot.CommitHeadroomPercent <= 20 || snapshot.BrowserBurstRecommended || snapshot.HeavyRecentProcessCount >= 3;
+
+            if (critical)
+            {
+                snapshot.State = "CriticalPressure";
+                snapshot.Summary = "Pressão crítica de memória";
+            }
+            else if (high)
+            {
+                snapshot.State = "HighPressure";
+                snapshot.Summary = "Pressão de memória elevada";
+            }
+            else if (observing)
+            {
+                snapshot.State = "Observing";
+                snapshot.Summary = "Observando pressão de memória";
+            }
+
+            snapshot.Relevant = !String.Equals(snapshot.State, "Normal", StringComparison.OrdinalIgnoreCase) || snapshot.BrowserBurstRecommended || snapshot.PagefileLimited || snapshot.LowMemorySignal;
+            snapshot.Signals.Add("RAM disponível " + snapshot.AvailablePhysicalMB.ToString("0.#", CultureInfo.InvariantCulture) + " MB de " + snapshot.TotalPhysicalMB.ToString("0.#", CultureInfo.InvariantCulture) + " MB.");
+            snapshot.Signals.Add("Commit livre " + snapshot.CommitHeadroomMB.ToString("0.#", CultureInfo.InvariantCulture) + " MB (" + snapshot.CommitHeadroomPercent.ToString(CultureInfo.InvariantCulture) + "%).");
+            snapshot.Signals.Add("Pagefile: " + snapshot.PagefileStatus + ".");
+            if (snapshot.LowMemorySignal) { snapshot.Signals.Add("Windows sinalizou baixa memória física."); }
+            if (snapshot.BrowserBurstRecommended) { snapshot.Signals.Add("Browser Burst Shield recomendado em modo shadow."); }
+            if (top != null) { snapshot.Signals.Add("Maior consumidor observado: " + top.Name + " (" + top.Pid.ToString(CultureInfo.InvariantCulture) + ")."); }
+        }
+        catch (Exception ex)
+        {
+            snapshot.Available = false;
+            snapshot.Relevant = false;
+            snapshot.State = "DiagnosticRequired";
+            snapshot.Summary = "Memória não analisada";
+            snapshot.Detail = "Falha ao montar diagnóstico de memória: " + ShortTaskError(ex.Message);
+            snapshot.Signals.Add("Falha no Memory Stability Guard: " + ShortTaskError(ex.Message));
+        }
+
+        MaybeLogMemoryStability(snapshot);
+        return snapshot;
+    }
+
+    private static List<object> BuildMemoryStabilityProcessPayload(List<MemoryStabilityProcessSample> samples)
+    {
+        List<object> result = new List<object>();
+        if (samples == null) { return result; }
+        foreach (MemoryStabilityProcessSample sample in samples.Take(5))
+        {
+            IDictionary<string, object> item = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            item["Name"] = sample.Name ?? "";
+            item["Pid"] = sample.Pid;
+            item["WorkingSetMB"] = sample.WorkingSetMB;
+            item["PrivateBytesMB"] = sample.PrivateBytesMB;
+            item["AgeSeconds"] = sample.AgeSeconds;
+            item["Browser"] = sample.Browser;
+            item["Foreground"] = sample.Foreground;
+            result.Add(item);
+        }
+        return result;
+    }
+
+    private static IDictionary<string, object> BuildMemoryStabilityPayload(MemoryStabilitySnapshot snapshot)
+    {
+        MemoryStabilitySnapshot value = snapshot ?? new MemoryStabilitySnapshot { Mode = MemoryStabilityGuardMode, State = "DiagnosticRequired", Summary = "Memória não analisada", Detail = "Snapshot indisponível." };
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Available"] = value.Available;
+        payload["Relevant"] = value.Relevant;
+        payload["Mode"] = value.Mode ?? MemoryStabilityGuardMode;
+        payload["State"] = value.State ?? "DiagnosticRequired";
+        payload["Summary"] = value.Summary ?? "";
+        payload["Detail"] = value.Detail ?? "";
+        payload["MemoryLoad"] = value.MemoryLoad;
+        payload["AvailablePhysicalMB"] = value.AvailablePhysicalMB;
+        payload["TotalPhysicalMB"] = value.TotalPhysicalMB;
+        payload["CommitUsedMB"] = value.CommitUsedMB;
+        payload["CommitLimitMB"] = value.CommitLimitMB;
+        payload["CommitHeadroomMB"] = value.CommitHeadroomMB;
+        payload["CommitHeadroomPercent"] = value.CommitHeadroomPercent;
+        payload["PagefileStatus"] = value.PagefileStatus ?? "";
+        payload["PagefileLimited"] = value.PagefileLimited;
+        payload["LowMemorySignal"] = value.LowMemorySignal;
+        payload["BrowserBurstRecommended"] = value.BrowserBurstRecommended;
+        payload["TopProcess"] = value.TopProcess ?? "";
+        payload["TopProcessPid"] = value.TopProcessPid;
+        payload["TopProcessPrivateMB"] = value.TopProcessPrivateMB;
+        payload["TopProcessWorkingSetMB"] = value.TopProcessWorkingSetMB;
+        payload["BrowserProcessCount"] = value.BrowserProcessCount;
+        payload["BrowserPrivateMB"] = value.BrowserPrivateMB;
+        payload["BrowserWorkingSetMB"] = value.BrowserWorkingSetMB;
+        payload["BrowserBurstState"] = value.BrowserBurstState ?? "";
+        payload["HeavyRecentProcessCount"] = value.HeavyRecentProcessCount;
+        payload["Signals"] = value.Signals ?? new List<string>();
+        payload["TopConsumers"] = BuildMemoryStabilityProcessPayload(value.TopConsumers);
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildMemoryStabilityPayload(CoreServiceSnapshot snapshot)
+    {
+        CoreServiceSnapshot value = snapshot ?? new CoreServiceSnapshot();
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Available"] = value.MemoryStabilityAvailable;
+        payload["Relevant"] = value.MemoryStabilityRelevant;
+        payload["Mode"] = String.IsNullOrWhiteSpace(value.MemoryStabilityMode) ? MemoryStabilityGuardMode : value.MemoryStabilityMode;
+        payload["State"] = value.MemoryStabilityState ?? "";
+        payload["Summary"] = value.MemoryStabilitySummary ?? "";
+        payload["Detail"] = value.MemoryStabilityDetail ?? "";
+        payload["MemoryLoad"] = value.MemoryStabilityMemoryLoad;
+        payload["AvailablePhysicalMB"] = value.MemoryStabilityAvailablePhysicalMB;
+        payload["TotalPhysicalMB"] = value.MemoryStabilityTotalPhysicalMB;
+        payload["CommitUsedMB"] = value.MemoryStabilityCommitUsedMB;
+        payload["CommitLimitMB"] = value.MemoryStabilityCommitLimitMB;
+        payload["CommitHeadroomMB"] = value.MemoryStabilityCommitHeadroomMB;
+        payload["CommitHeadroomPercent"] = value.MemoryStabilityCommitHeadroomPercent;
+        payload["PagefileStatus"] = value.MemoryStabilityPagefileStatus ?? "";
+        payload["PagefileLimited"] = value.MemoryStabilityPagefileLimited;
+        payload["LowMemorySignal"] = value.MemoryStabilityLowMemorySignal;
+        payload["BrowserBurstRecommended"] = value.MemoryStabilityBrowserBurstRecommended;
+        payload["TopProcess"] = value.MemoryStabilityTopProcess ?? "";
+        payload["TopProcessPid"] = value.MemoryStabilityTopProcessPid;
+        payload["TopProcessPrivateMB"] = value.MemoryStabilityTopProcessPrivateMB;
+        payload["TopProcessWorkingSetMB"] = value.MemoryStabilityTopProcessWorkingSetMB;
+        payload["BrowserProcessCount"] = value.MemoryStabilityBrowserProcessCount;
+        payload["BrowserPrivateMB"] = value.MemoryStabilityBrowserPrivateMB;
+        payload["BrowserWorkingSetMB"] = value.MemoryStabilityBrowserWorkingSetMB;
+        payload["BrowserBurstState"] = value.MemoryStabilityBrowserBurstState ?? "";
+        payload["HeavyRecentProcessCount"] = value.MemoryStabilityHeavyRecentProcessCount;
+        payload["Signals"] = value.MemoryStabilitySignals ?? new List<string>();
+        return payload;
+    }
+
+    private static void ApplyMemoryStabilitySnapshot(IDictionary<string, object> target, MemoryStabilitySnapshot snapshot)
+    {
+        if (target == null || snapshot == null) { return; }
+        target["MemoryStability"] = BuildMemoryStabilityPayload(snapshot);
+        target["MemoryStabilityAvailable"] = snapshot.Available;
+        target["MemoryStabilityRelevant"] = snapshot.Relevant;
+        target["MemoryStabilityMode"] = snapshot.Mode ?? MemoryStabilityGuardMode;
+        target["MemoryStabilityState"] = snapshot.State ?? "";
+        target["MemoryStabilitySummary"] = snapshot.Summary ?? "";
+        target["MemoryStabilityDetail"] = snapshot.Detail ?? "";
+        target["MemoryStabilityMemoryLoad"] = snapshot.MemoryLoad;
+        target["MemoryStabilityAvailablePhysicalMB"] = snapshot.AvailablePhysicalMB;
+        target["MemoryStabilityTotalPhysicalMB"] = snapshot.TotalPhysicalMB;
+        target["MemoryStabilityCommitUsedMB"] = snapshot.CommitUsedMB;
+        target["MemoryStabilityCommitLimitMB"] = snapshot.CommitLimitMB;
+        target["MemoryStabilityCommitHeadroomMB"] = snapshot.CommitHeadroomMB;
+        target["MemoryStabilityCommitHeadroomPercent"] = snapshot.CommitHeadroomPercent;
+        target["MemoryStabilityPagefileStatus"] = snapshot.PagefileStatus ?? "";
+        target["MemoryStabilityPagefileLimited"] = snapshot.PagefileLimited;
+        target["MemoryStabilityLowMemorySignal"] = snapshot.LowMemorySignal;
+        target["MemoryStabilityBrowserBurstRecommended"] = snapshot.BrowserBurstRecommended;
+        target["MemoryStabilityTopProcess"] = snapshot.TopProcess ?? "";
+        target["MemoryStabilityTopProcessPid"] = snapshot.TopProcessPid;
+        target["MemoryStabilityTopProcessPrivateMB"] = snapshot.TopProcessPrivateMB;
+        target["MemoryStabilityTopProcessWorkingSetMB"] = snapshot.TopProcessWorkingSetMB;
+        target["MemoryStabilityBrowserProcessCount"] = snapshot.BrowserProcessCount;
+        target["MemoryStabilityBrowserPrivateMB"] = snapshot.BrowserPrivateMB;
+        target["MemoryStabilityBrowserWorkingSetMB"] = snapshot.BrowserWorkingSetMB;
+        target["MemoryStabilityBrowserBurstState"] = snapshot.BrowserBurstState ?? "";
+        target["MemoryStabilityHeavyRecentProcessCount"] = snapshot.HeavyRecentProcessCount;
+        target["MemoryStabilitySignals"] = snapshot.Signals ?? new List<string>();
+    }
+
+    private static void MaybeLogMemoryStability(MemoryStabilitySnapshot snapshot)
+    {
+        if (snapshot == null || !snapshot.Relevant) { return; }
+        string signature = String.Join("|", new string[]
+        {
+            snapshot.State ?? "",
+            snapshot.CommitHeadroomPercent.ToString(CultureInfo.InvariantCulture),
+            snapshot.PagefileStatus ?? "",
+            snapshot.BrowserBurstRecommended ? "browser" : "",
+            snapshot.TopProcess ?? ""
+        });
+        lock (memoryStabilityLogLock)
+        {
+            if (String.Equals(signature, memoryStabilityLastLogSignature, StringComparison.Ordinal)) { return; }
+            memoryStabilityLastLogSignature = signature;
+        }
+        AppendOperationalLog("action=memory-stability-guard mode=" + SanitizeLogToken(snapshot.Mode) +
+            " state=" + SanitizeLogToken(snapshot.State) +
+            " ramLoad=" + snapshot.MemoryLoad.ToString(CultureInfo.InvariantCulture) +
+            " commitHeadroomPercent=" + snapshot.CommitHeadroomPercent.ToString(CultureInfo.InvariantCulture) +
+            " pagefile=" + SanitizeLogToken(snapshot.PagefileStatus) +
+            " top=" + SanitizeLogToken(snapshot.TopProcess) +
+            " browserPrivateMB=" + snapshot.BrowserPrivateMB.ToString("0.#", CultureInfo.InvariantCulture));
+    }
+
+    private static void AddSystemIntegrityIssue(SystemIntegritySnapshot snapshot, string issue)
+    {
+        if (snapshot == null || String.IsNullOrWhiteSpace(issue)) { return; }
+        if (!snapshot.Issues.Contains(issue)) { snapshot.Issues.Add(issue); }
+        snapshot.IssueCount = snapshot.Issues.Count;
+    }
+
+    private static void AddSystemOptimizationRecommendation(SystemIntegritySnapshot snapshot, SystemOptimizationRecommendation recommendation)
+    {
+        if (snapshot == null || recommendation == null || String.IsNullOrWhiteSpace(recommendation.Id) || String.IsNullOrWhiteSpace(recommendation.Title)) { return; }
+        if (snapshot.Recommendations.Any(item => String.Equals(item.Id, recommendation.Id, StringComparison.OrdinalIgnoreCase))) { return; }
+        if (String.IsNullOrWhiteSpace(recommendation.Tier)) { recommendation.Tier = "Optional"; }
+        if (String.IsNullOrWhiteSpace(recommendation.Risk)) { recommendation.Risk = "Revisao necessaria"; }
+        if (String.IsNullOrWhiteSpace(recommendation.Backup)) { recommendation.Backup = recommendation.BackupRequired ? "Snapshot obrigatorio antes de aplicar." : "Sem alteracao global do Windows."; }
+        if (String.IsNullOrWhiteSpace(recommendation.SafetyGate)) { recommendation.SafetyGate = recommendation.CanApply ? "Aplicavel apos confirmacao do usuario." : "Bloqueado ate snapshot, journal e rollback confirmados pelo servico."; }
+        recommendation.Experimental = recommendation.Experimental || String.Equals(recommendation.Tier, "Experimental", StringComparison.OrdinalIgnoreCase);
+        snapshot.Recommendations.Add(recommendation);
+    }
+
+    private static void RefreshSystemOptimizationRecommendationCounts(SystemIntegritySnapshot snapshot)
+    {
+        if (snapshot == null) { return; }
+        snapshot.RecommendationCount = snapshot.Recommendations == null ? 0 : snapshot.Recommendations.Count;
+        snapshot.SafeRecommendationCount = snapshot.Recommendations == null ? 0 : snapshot.Recommendations.Count(item => String.Equals(item.Tier, "Safe", StringComparison.OrdinalIgnoreCase));
+        snapshot.OptionalRecommendationCount = snapshot.Recommendations == null ? 0 : snapshot.Recommendations.Count(item => String.Equals(item.Tier, "Optional", StringComparison.OrdinalIgnoreCase));
+        snapshot.ExperimentalRecommendationCount = snapshot.Recommendations == null ? 0 : snapshot.Recommendations.Count(item => String.Equals(item.Tier, "Experimental", StringComparison.OrdinalIgnoreCase));
+        snapshot.RestartRecommendationCount = snapshot.Recommendations == null ? 0 : snapshot.Recommendations.Count(item => item.RequiresRestart || item.RequiresSignOut);
+        snapshot.ApplyBlockedRecommendationCount = snapshot.Recommendations == null ? 0 : snapshot.Recommendations.Count(item => !item.CanApply);
+    }
+
+    private static Dictionary<string, object> BuildSystemOptimizationRecommendationPayload(SystemOptimizationRecommendation recommendation)
+    {
+        SystemOptimizationRecommendation value = recommendation ?? new SystemOptimizationRecommendation();
+        Dictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Id"] = value.Id ?? "";
+        payload["Tier"] = value.Tier ?? "Optional";
+        payload["Title"] = value.Title ?? "";
+        payload["Summary"] = value.Summary ?? "";
+        payload["Category"] = value.Category ?? "";
+        payload["Reason"] = value.Reason ?? "";
+        payload["Compatibility"] = value.Compatibility ?? "";
+        payload["Risk"] = value.Risk ?? "";
+        payload["Impact"] = value.Impact ?? "";
+        payload["Restart"] = value.Restart ?? "";
+        payload["Backup"] = value.Backup ?? "";
+        payload["CurrentValue"] = value.CurrentValue ?? "";
+        payload["RecommendedValue"] = value.RecommendedValue ?? "";
+        payload["SafetyGate"] = value.SafetyGate ?? "";
+        payload["ActionKind"] = value.ActionKind ?? "";
+        payload["Source"] = value.Source ?? "Smart Nap";
+        payload["Documentation"] = value.Documentation ?? "";
+        payload["SelectedByDefault"] = value.SelectedByDefault;
+        payload["CanApply"] = value.CanApply;
+        payload["RequiresAdmin"] = value.RequiresAdmin;
+        payload["RequiresRestart"] = value.RequiresRestart;
+        payload["RequiresSignOut"] = value.RequiresSignOut;
+        payload["RequiresGameClosed"] = value.RequiresGameClosed;
+        payload["BackupRequired"] = value.BackupRequired;
+        payload["Reversible"] = value.Reversible;
+        payload["Experimental"] = value.Experimental;
+        payload["Details"] = value.Details ?? new List<string>();
+        return payload;
+    }
+
+    private static List<Dictionary<string, object>> BuildSystemOptimizationRecommendationPayloadList(List<SystemOptimizationRecommendation> recommendations)
+    {
+        List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
+        if (recommendations == null) { return result; }
+        foreach (SystemOptimizationRecommendation recommendation in recommendations)
+        {
+            result.Add(BuildSystemOptimizationRecommendationPayload(recommendation));
+        }
+        return result;
+    }
+
+    private static bool TryGetServiceStatusText(string serviceName, out string statusText, out bool running)
+    {
+        statusText = "Indisponivel";
+        running = false;
+        try
+        {
+            using (ServiceController controller = new ServiceController(serviceName))
+            {
+                ServiceControllerStatus status = controller.Status;
+                statusText = status.ToString();
+                running = status == ServiceControllerStatus.Running;
+                return true;
+            }
+        }
+        catch
+        {
+            statusText = "Nao encontrado";
+            running = false;
+            return false;
+        }
+    }
+
+    private static bool IsLikelyHybridCpu(HardwareSnapshot hardware)
+    {
+        string cpu = ((hardware == null ? "" : hardware.Cpu) + " " + (hardware == null ? "" : hardware.CpuDetail)).Trim();
+        if (String.IsNullOrWhiteSpace(cpu)) { return false; }
+        if (cpu.IndexOf("Core Ultra", StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+        if (cpu.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) < 0) { return false; }
+        Match match = Regex.Match(cpu, @"\bi[3579][\s-]?(\d{5})", RegexOptions.IgnoreCase);
+        if (!match.Success) { return false; }
+        string model = match.Groups[1].Value;
+        int generation;
+        if (model.Length < 2 || !Int32.TryParse(model.Substring(0, 2), NumberStyles.Integer, CultureInfo.InvariantCulture, out generation)) { return false; }
+        return generation >= 12;
+    }
+
+    private static bool TryQueryDisableDeleteNotify(out int value, out string detail)
+    {
+        value = -1;
+        detail = "";
+        try
+        {
+            RunResult result = RunHidden("fsutil.exe", "behavior query DisableDeleteNotify", 7000);
+            string output = result == null ? "" : (result.Output ?? "");
+            if (result == null || result.ExitCode != 0 || String.IsNullOrWhiteSpace(output))
+            {
+                detail = "Consulta TRIM/UNMAP indisponivel.";
+                return false;
+            }
+            Match match = Regex.Match(output, @"NTFS\s+DisableDeleteNotify\s*=\s*(\d+)", RegexOptions.IgnoreCase);
+            if (!match.Success) { match = Regex.Match(output, @"DisableDeleteNotify\s*=\s*(\d+)", RegexOptions.IgnoreCase); }
+            if (!match.Success)
+            {
+                detail = ShortTaskError(output);
+                return false;
+            }
+            value = ParseInt(match.Groups[1].Value, -1);
+            detail = value == 0 ? "TRIM/UNMAP habilitado." : "TRIM/UNMAP pode estar desabilitado.";
+            return value >= 0;
+        }
+        catch (Exception ex)
+        {
+            detail = ShortTaskError(ex.Message);
+            return false;
+        }
+    }
+
+    private static SystemIntegritySnapshot BuildSystemIntegritySnapshot(SessionAgentSnapshot sessionAgent, string source)
+    {
+        SystemIntegritySnapshot snapshot = new SystemIntegritySnapshot();
+        snapshot.Available = true;
+        snapshot.Mode = SystemIntegrityGuardMode;
+        snapshot.State = "Healthy";
+        snapshot.Summary = "Windows sem alertas";
+        snapshot.Detail = "Modo shadow: diagnostico ativo; nenhuma chave global e nenhuma politica de scheduler sao alteradas automaticamente.";
+        snapshot.MmcssServiceStatus = "Indisponivel";
+        snapshot.SystemResponsivenessState = "Nao analisado";
+        snapshot.HybridSchedulerState = "Automático do Windows";
+        snapshot.HybridSchedulerDetail = "Sem afinidade rigida; preferencias P/E-core permanecem sob controle do Windows.";
+        snapshot.SelfThrottleState = "Normal";
+        snapshot.SelfThrottleDetail = "UI em cadencia normal.";
+        snapshot.BackupAvailable = false;
+        snapshot.LogicalProcessorCount = Environment.ProcessorCount;
+
+        try
+        {
+            string serviceStatus;
+            bool serviceRunning;
+            if (TryGetServiceStatusText("MMCSS", out serviceStatus, out serviceRunning))
+            {
+                snapshot.MmcssServiceStatus = serviceStatus;
+                snapshot.MmcssServiceRunning = serviceRunning;
+                if (serviceRunning) { snapshot.Signals.Add("MMCSS ativo."); }
+                else
+                {
+                    AddSystemIntegrityIssue(snapshot, "MMCSS nao esta em execucao.");
+                    AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                    {
+                        Id = "mmcss-service-state",
+                        Tier = "Optional",
+                        Title = "Revisar servico MMCSS",
+                        Summary = "O agendador multimidia do Windows nao esta em execucao no snapshot atual.",
+                        Category = "Responsividade multimidia",
+                        Reason = "Status real retornado pelo Windows: " + serviceStatus + ".",
+                        Compatibility = "Windows retornou o servico MMCSS, mas ele nao esta ativo.",
+                        Risk = "Medio",
+                        Impact = "Pode afetar prioridades de audio, captura e jogos que dependem de classes multimidia.",
+                        Restart = "Pode exigir reinicio do servico ou do Windows.",
+                        Backup = "Sem alteracao automatica; exige diagnostico de servico antes de qualquer reparo.",
+                        CurrentValue = serviceStatus,
+                        RecommendedValue = "Running",
+                        SafetyGate = "Bloqueado: reparo de servico precisa de fluxo dedicado, permissao administrativa e rollback.",
+                        RequiresAdmin = true,
+                        Reversible = false,
+                        Source = "Windows ServiceController + Smart Nap"
+                    });
+                }
+            }
+            else
+            {
+                AddSystemIntegrityIssue(snapshot, "Servico MMCSS nao encontrado.");
+                AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                {
+                    Id = "mmcss-service-missing",
+                    Tier = "Optional",
+                    Title = "Diagnosticar MMCSS ausente",
+                    Summary = "O Windows nao retornou o servico MMCSS para a consulta atual.",
+                    Category = "Responsividade multimidia",
+                    Reason = "A consulta local nao encontrou o servico Multimedia Class Scheduler.",
+                    Compatibility = "Informacao insuficiente para alterar o sistema com seguranca.",
+                    Risk = "Alto",
+                    Impact = "Sem MMCSS validado, jogos, audio e captura podem nao receber a politica multimidia esperada.",
+                    Restart = "Indefinido ate o diagnostico do Windows.",
+                    Backup = "Nenhuma alteracao automatica sera aplicada.",
+                    CurrentValue = "Nao encontrado",
+                    RecommendedValue = "Diagnostico manual assistido",
+                    SafetyGate = "Bloqueado: o Smart Nap nao recria servicos do Windows automaticamente.",
+                    RequiresAdmin = true,
+                    Reversible = false,
+                    Source = "Windows ServiceController + Smart Nap"
+                });
+            }
+
+            int responsiveness;
+            if (TryReadRegistryIntValue(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile", "SystemResponsiveness", out responsiveness))
+            {
+                snapshot.SystemResponsiveness = responsiveness;
+                if (responsiveness == 100)
+                {
+                    snapshot.SystemResponsivenessState = "MMCSS desativado";
+                    snapshot.SystemResponsivenessDetail = "Valor 100 desativa a reserva do MMCSS.";
+                    AddSystemIntegrityIssue(snapshot, "SystemResponsiveness = 100 pode desativar o MMCSS.");
+                    AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                    {
+                        Id = "mmcss-systemresponsiveness-100",
+                        Tier = "Safe",
+                        Title = "Restaurar integridade do MMCSS",
+                        Summary = "SystemResponsiveness esta em 100, estado documentado que desativa a reserva do MMCSS.",
+                        Category = "Responsividade do sistema",
+                        Reason = "Valor atual lido em HKLM\\...\\Multimedia\\SystemProfile: 100.",
+                        Compatibility = "Windows compatível; MMCSS deve estar presente antes da aplicacao.",
+                        Risk = "Baixo com backup; bloqueado sem snapshot.",
+                        Impact = "Pode recuperar o comportamento esperado para tarefas multimidia e jogos responsivos.",
+                        Restart = "Reinicializacao ou nova sessao pode ser necessaria.",
+                        Backup = "Snapshot do Registro obrigatorio antes de alterar.",
+                        CurrentValue = "100",
+                        RecommendedValue = "Restaurar valor documentado pelo Windows ou valor anterior confiavel do backup.",
+                        SafetyGate = "Bloqueado: exige snapshot, journal de aplicacao e rollback por item.",
+                        SelectedByDefault = true,
+                        CanApply = false,
+                        RequiresAdmin = true,
+                        RequiresRestart = true,
+                        BackupRequired = true,
+                        Reversible = true,
+                        Source = "Microsoft MMCSS + Smart Nap Integrity Check",
+                        Documentation = "Multimedia Class Scheduler Service"
+                    });
+                }
+                else if (responsiveness < 0 || responsiveness > 100)
+                {
+                    snapshot.SystemResponsivenessState = "Fora da faixa";
+                    snapshot.SystemResponsivenessDetail = "Valor fora da faixa documentada.";
+                    AddSystemIntegrityIssue(snapshot, "SystemResponsiveness fora da faixa documentada.");
+                    AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                    {
+                        Id = "mmcss-systemresponsiveness-range",
+                        Tier = "Safe",
+                        Title = "Corrigir valor fora da faixa do MMCSS",
+                        Summary = "SystemResponsiveness esta fora da faixa documentada para o Windows.",
+                        Category = "Responsividade do sistema",
+                        Reason = "Valor atual lido: " + responsiveness.ToString(CultureInfo.InvariantCulture) + ".",
+                        Compatibility = "Ajuste so deve ser aplicado apos confirmar MMCSS, chave e backup.",
+                        Risk = "Baixo com backup; bloqueado sem snapshot.",
+                        Impact = "Remove configuracao inconsistente herdada de tweak externo.",
+                        Restart = "Reinicializacao ou nova sessao pode ser necessaria.",
+                        Backup = "Snapshot do Registro obrigatorio antes de alterar.",
+                        CurrentValue = responsiveness.ToString(CultureInfo.InvariantCulture),
+                        RecommendedValue = "Restaurar valor documentado pelo Windows ou valor anterior confiavel do backup.",
+                        SafetyGate = "Bloqueado: exige snapshot, journal de aplicacao e rollback por item.",
+                        SelectedByDefault = true,
+                        CanApply = false,
+                        RequiresAdmin = true,
+                        RequiresRestart = true,
+                        BackupRequired = true,
+                        Reversible = true,
+                        Source = "Microsoft MMCSS + Smart Nap Integrity Check",
+                        Documentation = "Multimedia Class Scheduler Service"
+                    });
+                }
+                else if (responsiveness < 10)
+                {
+                    snapshot.SystemResponsivenessState = "Alterado por tweak";
+                    snapshot.SystemResponsivenessDetail = "O Windows trata valores abaixo de 10 como 20.";
+                    AddSystemIntegrityIssue(snapshot, "SystemResponsiveness abaixo de 10 exige revisao; o Windows interpreta como 20.");
+                    AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                    {
+                        Id = "mmcss-systemresponsiveness-low",
+                        Tier = "Safe",
+                        Title = "Revisar SystemResponsiveness alterado",
+                        Summary = "O valor abaixo de 10 parece tweak externo; o Windows normaliza esse caso para 20.",
+                        Category = "Responsividade do sistema",
+                        Reason = "Valor atual lido: " + responsiveness.ToString(CultureInfo.InvariantCulture) + ". A documentacao do Windows trata valores abaixo de 10 como 20.",
+                        Compatibility = "Windows compatível; ajuste reversivel com snapshot do Registro.",
+                        Risk = "Baixo com backup; bloqueado sem snapshot.",
+                        Impact = "Remove uma configuracao enganosa que nao entrega o efeito anunciado por tweaks antigos.",
+                        Restart = "Reinicializacao ou nova sessao pode ser necessaria.",
+                        Backup = "Snapshot do Registro obrigatorio antes de alterar.",
+                        CurrentValue = responsiveness.ToString(CultureInfo.InvariantCulture),
+                        RecommendedValue = "Valor documentado/normalizado pelo Windows apos backup.",
+                        SafetyGate = "Bloqueado: exige snapshot, journal de aplicacao e rollback por item.",
+                        SelectedByDefault = true,
+                        CanApply = false,
+                        RequiresAdmin = true,
+                        RequiresRestart = true,
+                        BackupRequired = true,
+                        Reversible = true,
+                        Source = "Microsoft MMCSS + Smart Nap Integrity Check",
+                        Documentation = "Multimedia Class Scheduler Service"
+                    });
+                }
+                else
+                {
+                    snapshot.SystemResponsivenessState = "Dentro da faixa";
+                    snapshot.SystemResponsivenessDetail = "Valor documentado.";
+                    snapshot.Signals.Add("SystemResponsiveness = " + responsiveness.ToString(CultureInfo.InvariantCulture) + ".");
+                }
+            }
+            else
+            {
+                snapshot.SystemResponsivenessState = "Nao identificado";
+                snapshot.SystemResponsivenessDetail = "Chave MMCSS nao retornou valor.";
+                snapshot.Signals.Add("SystemResponsiveness nao identificado.");
+            }
+
+            string[] mmcssTasks = new string[] { "Games", "Audio", "Capture", "Playback" };
+            List<string> missingTasks = new List<string>();
+            foreach (string task in mmcssTasks)
+            {
+                if (!RegistrySubKeyExists(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\" + task))
+                {
+                    missingTasks.Add(task);
+                }
+            }
+            if (missingTasks.Count > 0)
+            {
+                string missingText = String.Join(", ", missingTasks.ToArray());
+                AddSystemIntegrityIssue(snapshot, "Tarefas MMCSS ausentes: " + missingText + ".");
+                AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                {
+                    Id = "mmcss-tasks-missing",
+                    Tier = "Optional",
+                    Title = "Revisar tarefas multimidia ausentes",
+                    Summary = "Uma ou mais classes MMCSS esperadas nao foram encontradas no Registro.",
+                    Category = "Responsividade multimidia",
+                    Reason = "Tarefas ausentes: " + missingText + ".",
+                    Compatibility = "Aplicacao automatica bloqueada; reparar tarefas MMCSS sem fonte confiavel pode piorar o Windows.",
+                    Risk = "Alto",
+                    Impact = "Pode afetar Games, Audio, Capture ou Playback dependendo do app.",
+                    Restart = "Indefinido ate diagnostico de reparo.",
+                    Backup = "Nenhuma alteracao automatica sera aplicada.",
+                    CurrentValue = missingText,
+                    RecommendedValue = "Reparo validado pelo Windows ou restauracao por backup confiavel.",
+                    SafetyGate = "Bloqueado: o Smart Nap nao recria tarefas MMCSS sem origem assinada/validada.",
+                    RequiresAdmin = true,
+                    BackupRequired = true,
+                    Reversible = false,
+                    Source = "Microsoft MMCSS + Smart Nap Integrity Check"
+                });
+            }
+            else { snapshot.Signals.Add("Tarefas MMCSS principais presentes."); }
+
+            int ntfsMemory;
+            if (TryReadRegistryIntValue(@"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsMemoryUsage", out ntfsMemory))
+            {
+                if (ntfsMemory >= 2)
+                {
+                    AddSystemIntegrityIssue(snapshot, "NtfsMemoryUsage ampliado pode reduzir memoria disponivel para jogos.");
+                    AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                    {
+                        Id = "ntfs-memory-usage-expanded",
+                        Tier = "Optional",
+                        Title = "Revisar cache ampliado do NTFS",
+                        Summary = "NtfsMemoryUsage esta ampliado e pode competir com RAM usada por jogos quando o sistema fica pressionado.",
+                        Category = "Memoria e armazenamento",
+                        Reason = "Valor atual lido em HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem: " + ntfsMemory.ToString(CultureInfo.InvariantCulture) + ".",
+                        Compatibility = "Windows compatível; recomendacao depende da pressao real de RAM e deve ser reversivel.",
+                        Risk = "Baixo com backup; opcional conforme uso.",
+                        Impact = "Pode devolver margem de RAM em PCs que ja chegam perto do limite durante jogos.",
+                        Restart = "Reinicializacao pode ser necessaria para efeito completo.",
+                        Backup = "Snapshot do Registro obrigatorio antes de alterar.",
+                        CurrentValue = ntfsMemory.ToString(CultureInfo.InvariantCulture),
+                        RecommendedValue = "Padrao do Windows ou valor anterior confiavel do backup.",
+                        SafetyGate = "Bloqueado: exige snapshot, journal de aplicacao e rollback por item.",
+                        SelectedByDefault = false,
+                        CanApply = false,
+                        RequiresAdmin = true,
+                        RequiresRestart = true,
+                        BackupRequired = true,
+                        Reversible = true,
+                        Source = "Microsoft fsutil/FileSystem + Smart Nap Sanity Scanner",
+                        Documentation = "fsutil behavior memoryusage"
+                    });
+                }
+                else { snapshot.Signals.Add("NtfsMemoryUsage dentro do esperado."); }
+            }
+
+            int mftZone;
+            if (TryReadRegistryIntValue(@"SYSTEM\CurrentControlSet\Control\FileSystem", "MftZoneReservation", out mftZone) && mftZone > 0)
+            {
+                snapshot.Signals.Add("MftZoneReservation alterado: " + mftZone.ToString(CultureInfo.InvariantCulture) + ".");
+            }
+
+            int lastAccess;
+            if (TryReadRegistryIntValue(@"SYSTEM\CurrentControlSet\Control\FileSystem", "NtfsDisableLastAccessUpdate", out lastAccess))
+            {
+                snapshot.Signals.Add("NtfsDisableLastAccessUpdate = " + lastAccess.ToString(CultureInfo.InvariantCulture) + ".");
+            }
+
+            int presenceQos;
+            if (TryReadRegistryIntValue(@"SYSTEM\CurrentControlSet\Control\Power", "DisableUserPresenceQos", out presenceQos) && presenceQos != 0)
+            {
+                AddSystemIntegrityIssue(snapshot, "DisableUserPresenceQos esta ativo; esse ajuste e indicado principalmente para benchmarks automatizados.");
+                AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                {
+                    Id = "user-presence-qos-disabled",
+                    Tier = "Optional",
+                    Title = "Revisar User Presence QoS",
+                    Summary = "Uma heuristica de presenca do usuario esta desativada; isso costuma fazer sentido para benchmarks, nao como boost gamer universal.",
+                    Category = "Politicas de energia",
+                    Reason = "DisableUserPresenceQos esta ativo no snapshot atual.",
+                    Compatibility = "Ajuste sensivel; recomendacao depende do perfil de uso e precisa de backup.",
+                    Risk = "Medio",
+                    Impact = "Pode restaurar comportamento normal de responsividade/energia fora de benchmarks automatizados.",
+                    Restart = "Reinicializacao ou nova sessao pode ser necessaria.",
+                    Backup = "Snapshot do Registro obrigatorio antes de alterar.",
+                    CurrentValue = presenceQos.ToString(CultureInfo.InvariantCulture),
+                    RecommendedValue = "Padrao do Windows ou valor anterior confiavel do backup.",
+                    SafetyGate = "Bloqueado: exige snapshot, journal e confirmacao explicita do usuario.",
+                    SelectedByDefault = false,
+                    CanApply = false,
+                    RequiresAdmin = true,
+                    RequiresRestart = true,
+                    BackupRequired = true,
+                    Reversible = true,
+                    Source = "Windows power policy + Smart Nap Sanity Scanner"
+                });
+            }
+
+            int deleteNotify;
+            string trimDetail;
+            if (TryQueryDisableDeleteNotify(out deleteNotify, out trimDetail))
+            {
+                if (deleteNotify == 0) { snapshot.Signals.Add("TRIM/UNMAP habilitado."); }
+                else
+                {
+                    AddSystemIntegrityIssue(snapshot, "DisableDeleteNotify indica TRIM/UNMAP desabilitado.");
+                    AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                    {
+                        Id = "storage-trim-disabled",
+                        Tier = "Safe",
+                        Title = "Validar TRIM/UNMAP do armazenamento",
+                        Summary = "O Windows informou DisableDeleteNotify diferente de zero no snapshot atual.",
+                        Category = "Armazenamento",
+                        Reason = "Consulta fsutil retornou: " + trimDetail + ".",
+                        Compatibility = "Aplicar somente se o volume e o dispositivo oferecerem suporte real a TRIM/UNMAP.",
+                        Risk = "Baixo quando suportado; bloqueado ate validacao do dispositivo.",
+                        Impact = "Pode preservar desempenho e limpeza interna em SSD/NVMe compatível.",
+                        Restart = "Normalmente nao exige reinicio, mas a validacao do volume e obrigatoria.",
+                        Backup = "Snapshot e verificacao de suporte obrigatorios antes de alterar.",
+                        CurrentValue = deleteNotify.ToString(CultureInfo.InvariantCulture),
+                        RecommendedValue = "0 somente em dispositivo com suporte confirmado.",
+                        SafetyGate = "Bloqueado: exige validacao do tipo de disco/volume e rollback.",
+                        SelectedByDefault = false,
+                        CanApply = false,
+                        RequiresAdmin = true,
+                        BackupRequired = true,
+                        Reversible = true,
+                        Source = "Microsoft fsutil + Smart Nap Sanity Scanner",
+                        Documentation = "fsutil behavior DisableDeleteNotify"
+                    });
+                }
+            }
+            else if (!String.IsNullOrWhiteSpace(trimDetail))
+            {
+                snapshot.Signals.Add(trimDetail);
+            }
+
+            HardwareSnapshot hardware = GetHardwareSnapshot();
+            snapshot.HybridCpuDetected = IsLikelyHybridCpu(hardware);
+            if (snapshot.HybridCpuDetected)
+            {
+                snapshot.HybridSchedulerState = "CPU hibrida detectada";
+                snapshot.HybridSchedulerDetail = "Guard em shadow: sem afinidade rigida; perfis futuros devem preferir P-cores/E-cores por politica validada.";
+                snapshot.Signals.Add("CPU hibrida provavel; scheduler mantido no automatico do Windows.");
+                AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                {
+                    Id = "hybrid-cpu-scheduler-guard",
+                    Tier = "Experimental",
+                    Title = "Preparar perfil para CPU hibrida",
+                    Summary = "O PC parece usar P-cores/E-cores; o Smart Nap deve preferir politicas por contexto, sem afinidade rigida por padrao.",
+                    Category = "Agendamento de CPU",
+                    Reason = "CPU detectada: " + (hardware == null ? "Nao identificada" : FirstNonEmpty(hardware.Cpu, "Nao identificada")) + ".",
+                    Compatibility = "Somente shadow nesta versao; nenhuma politica global de scheduler sera alterada automaticamente.",
+                    Risk = "Experimental",
+                    Impact = "Base para favorecer desempenho no foreground e eficiencia no fundo sem travar processos em nucleos fixos.",
+                    Restart = "Nao aplicavel nesta versao shadow.",
+                    Backup = "Sem alteracao global do Windows.",
+                    CurrentValue = "Automatico do Windows",
+                    RecommendedValue = "Perfil contextual validado por CPU/familia em versao futura.",
+                    SafetyGate = "Bloqueado: SCHEDPOLICY/SHORTSCHEDPOLICY globais exigem validacao por familia de CPU e rollback.",
+                    SelectedByDefault = false,
+                    CanApply = false,
+                    BackupRequired = true,
+                    Reversible = true,
+                    Experimental = true,
+                    Source = "Windows heterogeneous scheduling + Smart Nap Hybrid Guard"
+                });
+            }
+            else
+            {
+                snapshot.Signals.Add("CPU hibrida nao detectada pelo perfil atual.");
+            }
+
+            bool gameOrFullscreen = sessionAgent != null && (sessionAgent.ForegroundIsGame || sessionAgent.ForegroundFullscreen || IsMemoryStabilityGamingContext(sessionAgent));
+            snapshot.SelfThrottleEligible = gameOrFullscreen;
+            if (gameOrFullscreen)
+            {
+                snapshot.SelfThrottleState = "Modo leve recomendado";
+                snapshot.SelfThrottleDetail = "Jogo/tela cheia em foco; o launcher pode reduzir cadencia visual e coleta nao essencial.";
+                snapshot.Signals.Add("Low Impact Runtime elegivel nesta sessao.");
+                AddSystemOptimizationRecommendation(snapshot, new SystemOptimizationRecommendation
+                {
+                    Id = "smart-nap-low-impact-runtime",
+                    Tier = "Safe",
+                    Title = "Manter Smart Nap em baixo impacto durante jogo",
+                    Summary = "Quando jogo ou tela cheia esta em foco, o launcher reduz cadencia visual e trabalho nao essencial.",
+                    Category = "Peso do proprio Smart Nap",
+                    Reason = "Sessao atual indica jogo/tela cheia ou contexto de jogo pelo Session Agent.",
+                    Compatibility = "Gerenciado pelo proprio processo; nao altera chaves globais do Windows.",
+                    Risk = "Baixo",
+                    Impact = "Reduz interferencia do launcher em CPU, I/O, memoria e atualizacoes visuais durante jogo.",
+                    Restart = "Nao exige reinicio.",
+                    Backup = "Nao modifica Registro nem plano de energia global.",
+                    CurrentValue = "Elegivel nesta sessao",
+                    RecommendedValue = "Ativar automaticamente quando o jogo estiver em foco ou a janela estiver minimizada.",
+                    SafetyGate = "Seguro: rotina interna reversivel e limitada ao processo do Smart Nap.",
+                    SelectedByDefault = true,
+                    CanApply = false,
+                    Reversible = true,
+                    Source = "PROCESS_MODE_BACKGROUND_BEGIN + Smart Nap Low Impact Runtime",
+                    Documentation = "SetPriorityClass background mode"
+                });
+            }
+            else
+            {
+                snapshot.SelfThrottleState = "Cadencia normal";
+                snapshot.SelfThrottleDetail = "Nenhum jogo ou tela cheia exige reducao extra agora.";
+            }
+
+            snapshot.IssueCount = snapshot.Issues.Count;
+            RefreshSystemOptimizationRecommendationCounts(snapshot);
+            if (snapshot.IssueCount > 0)
+            {
+                snapshot.State = "Attention";
+                snapshot.Summary = snapshot.RecommendationCount > 0
+                    ? (snapshot.RecommendationCount.ToString(CultureInfo.InvariantCulture) + " " + (snapshot.RecommendationCount == 1 ? "recomendação" : "recomendações") + " para revisar")
+                    : "Tweaks do Windows exigem revisão";
+                snapshot.Detail = snapshot.Issues[0];
+            }
+            else if (snapshot.HybridCpuDetected || snapshot.SelfThrottleEligible)
+            {
+                snapshot.State = "Observing";
+                snapshot.Summary = "Guardas de sistema em shadow";
+            }
+
+            RefreshSystemOptimizationRecommendationCounts(snapshot);
+            snapshot.Relevant = snapshot.IssueCount > 0 || snapshot.HybridCpuDetected || snapshot.SelfThrottleEligible || snapshot.RecommendationCount > 0;
+        }
+        catch (Exception ex)
+        {
+            snapshot.Available = false;
+            snapshot.Relevant = false;
+            snapshot.State = "DiagnosticRequired";
+            snapshot.Summary = "Windows nao analisado";
+            snapshot.Detail = "Falha ao montar diagnostico do sistema: " + ShortTaskError(ex.Message);
+            snapshot.Signals.Add("Falha no System Integrity Guard: " + ShortTaskError(ex.Message));
+        }
+
+        MaybeLogSystemIntegrity(snapshot);
+        return snapshot;
+    }
+
+    private static IDictionary<string, object> BuildSystemIntegrityPayload(SystemIntegritySnapshot snapshot)
+    {
+        SystemIntegritySnapshot value = snapshot ?? new SystemIntegritySnapshot { Mode = SystemIntegrityGuardMode, State = "DiagnosticRequired", Summary = "Windows nao analisado", Detail = "Snapshot indisponivel." };
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Available"] = value.Available;
+        payload["Relevant"] = value.Relevant;
+        payload["Mode"] = value.Mode ?? SystemIntegrityGuardMode;
+        payload["State"] = value.State ?? "DiagnosticRequired";
+        payload["Summary"] = value.Summary ?? "";
+        payload["Detail"] = value.Detail ?? "";
+        payload["BackupAvailable"] = value.BackupAvailable;
+        payload["MmcssServiceRunning"] = value.MmcssServiceRunning;
+        payload["MmcssServiceStatus"] = value.MmcssServiceStatus ?? "";
+        payload["SystemResponsiveness"] = value.SystemResponsiveness;
+        payload["SystemResponsivenessState"] = value.SystemResponsivenessState ?? "";
+        payload["SystemResponsivenessDetail"] = value.SystemResponsivenessDetail ?? "";
+        payload["HybridCpuDetected"] = value.HybridCpuDetected;
+        payload["LogicalProcessorCount"] = value.LogicalProcessorCount;
+        payload["HybridSchedulerState"] = value.HybridSchedulerState ?? "";
+        payload["HybridSchedulerDetail"] = value.HybridSchedulerDetail ?? "";
+        payload["SelfThrottleEligible"] = value.SelfThrottleEligible;
+        payload["SelfThrottleState"] = value.SelfThrottleState ?? "";
+        RefreshSystemOptimizationRecommendationCounts(value);
+        payload["SelfThrottleDetail"] = value.SelfThrottleDetail ?? "";
+        payload["IssueCount"] = value.IssueCount;
+        payload["RecommendationCount"] = value.RecommendationCount;
+        payload["SafeRecommendationCount"] = value.SafeRecommendationCount;
+        payload["OptionalRecommendationCount"] = value.OptionalRecommendationCount;
+        payload["ExperimentalRecommendationCount"] = value.ExperimentalRecommendationCount;
+        payload["RestartRecommendationCount"] = value.RestartRecommendationCount;
+        payload["ApplyBlockedRecommendationCount"] = value.ApplyBlockedRecommendationCount;
+        payload["Recommendations"] = BuildSystemOptimizationRecommendationPayloadList(value.Recommendations);
+        payload["Signals"] = value.Signals ?? new List<string>();
+        payload["Issues"] = value.Issues ?? new List<string>();
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildSystemIntegrityPayload(CoreServiceSnapshot snapshot)
+    {
+        CoreServiceSnapshot value = snapshot ?? new CoreServiceSnapshot();
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Available"] = value.SystemIntegrityAvailable;
+        payload["Relevant"] = value.SystemIntegrityRelevant;
+        payload["Mode"] = String.IsNullOrWhiteSpace(value.SystemIntegrityMode) ? SystemIntegrityGuardMode : value.SystemIntegrityMode;
+        payload["State"] = value.SystemIntegrityState ?? "";
+        payload["Summary"] = value.SystemIntegritySummary ?? "";
+        payload["Detail"] = value.SystemIntegrityDetail ?? "";
+        payload["BackupAvailable"] = value.SystemIntegrityBackupAvailable;
+        payload["MmcssServiceRunning"] = value.SystemIntegrityMmcssServiceRunning;
+        payload["MmcssServiceStatus"] = value.SystemIntegrityMmcssServiceStatus ?? "";
+        payload["SystemResponsiveness"] = value.SystemIntegritySystemResponsiveness;
+        payload["SystemResponsivenessState"] = value.SystemIntegritySystemResponsivenessState ?? "";
+        payload["SystemResponsivenessDetail"] = value.SystemIntegritySystemResponsivenessDetail ?? "";
+        payload["HybridCpuDetected"] = value.SystemIntegrityHybridCpuDetected;
+        payload["LogicalProcessorCount"] = value.SystemIntegrityLogicalProcessorCount;
+        payload["HybridSchedulerState"] = value.SystemIntegrityHybridSchedulerState ?? "";
+        payload["HybridSchedulerDetail"] = value.SystemIntegrityHybridSchedulerDetail ?? "";
+        payload["SelfThrottleEligible"] = value.SystemIntegritySelfThrottleEligible;
+        payload["SelfThrottleState"] = value.SystemIntegritySelfThrottleState ?? "";
+        payload["SelfThrottleDetail"] = value.SystemIntegritySelfThrottleDetail ?? "";
+        payload["IssueCount"] = value.SystemIntegrityIssueCount;
+        payload["RecommendationCount"] = value.SystemIntegrityRecommendationCount;
+        payload["SafeRecommendationCount"] = value.SystemIntegritySafeRecommendationCount;
+        payload["OptionalRecommendationCount"] = value.SystemIntegrityOptionalRecommendationCount;
+        payload["ExperimentalRecommendationCount"] = value.SystemIntegrityExperimentalRecommendationCount;
+        payload["RestartRecommendationCount"] = value.SystemIntegrityRestartRecommendationCount;
+        payload["ApplyBlockedRecommendationCount"] = value.SystemIntegrityApplyBlockedRecommendationCount;
+        payload["Recommendations"] = value.SystemIntegrityRecommendations ?? new List<Dictionary<string, object>>();
+        payload["Signals"] = value.SystemIntegritySignals ?? new List<string>();
+        payload["Issues"] = value.SystemIntegrityIssues ?? new List<string>();
+        return payload;
+    }
+
+    private static void ApplySystemIntegritySnapshot(IDictionary<string, object> target, SystemIntegritySnapshot snapshot)
+    {
+        if (target == null || snapshot == null) { return; }
+        target["SystemIntegrity"] = BuildSystemIntegrityPayload(snapshot);
+        target["SystemIntegrityAvailable"] = snapshot.Available;
+        target["SystemIntegrityRelevant"] = snapshot.Relevant;
+        target["SystemIntegrityMode"] = snapshot.Mode ?? SystemIntegrityGuardMode;
+        target["SystemIntegrityState"] = snapshot.State ?? "";
+        target["SystemIntegritySummary"] = snapshot.Summary ?? "";
+        target["SystemIntegrityDetail"] = snapshot.Detail ?? "";
+        target["SystemIntegrityBackupAvailable"] = snapshot.BackupAvailable;
+        target["SystemIntegrityMmcssServiceRunning"] = snapshot.MmcssServiceRunning;
+        target["SystemIntegrityMmcssServiceStatus"] = snapshot.MmcssServiceStatus ?? "";
+        target["SystemIntegritySystemResponsiveness"] = snapshot.SystemResponsiveness;
+        target["SystemIntegritySystemResponsivenessState"] = snapshot.SystemResponsivenessState ?? "";
+        target["SystemIntegritySystemResponsivenessDetail"] = snapshot.SystemResponsivenessDetail ?? "";
+        target["SystemIntegrityHybridCpuDetected"] = snapshot.HybridCpuDetected;
+        target["SystemIntegrityLogicalProcessorCount"] = snapshot.LogicalProcessorCount;
+        target["SystemIntegrityHybridSchedulerState"] = snapshot.HybridSchedulerState ?? "";
+        target["SystemIntegrityHybridSchedulerDetail"] = snapshot.HybridSchedulerDetail ?? "";
+        target["SystemIntegritySelfThrottleEligible"] = snapshot.SelfThrottleEligible;
+        target["SystemIntegritySelfThrottleState"] = snapshot.SelfThrottleState ?? "";
+        RefreshSystemOptimizationRecommendationCounts(snapshot);
+        target["SystemIntegritySelfThrottleDetail"] = snapshot.SelfThrottleDetail ?? "";
+        target["SystemIntegrityIssueCount"] = snapshot.IssueCount;
+        target["SystemIntegrityRecommendationCount"] = snapshot.RecommendationCount;
+        target["SystemIntegritySafeRecommendationCount"] = snapshot.SafeRecommendationCount;
+        target["SystemIntegrityOptionalRecommendationCount"] = snapshot.OptionalRecommendationCount;
+        target["SystemIntegrityExperimentalRecommendationCount"] = snapshot.ExperimentalRecommendationCount;
+        target["SystemIntegrityRestartRecommendationCount"] = snapshot.RestartRecommendationCount;
+        target["SystemIntegrityApplyBlockedRecommendationCount"] = snapshot.ApplyBlockedRecommendationCount;
+        target["SystemIntegrityRecommendations"] = BuildSystemOptimizationRecommendationPayloadList(snapshot.Recommendations);
+        target["SystemIntegritySignals"] = snapshot.Signals ?? new List<string>();
+        target["SystemIntegrityIssues"] = snapshot.Issues ?? new List<string>();
+    }
+
+    private static void MaybeLogSystemIntegrity(SystemIntegritySnapshot snapshot)
+    {
+        if (snapshot == null || !snapshot.Relevant) { return; }
+        string signature = String.Join("|", new string[]
+        {
+            snapshot.State ?? "",
+            snapshot.SystemResponsiveness.ToString(CultureInfo.InvariantCulture),
+            snapshot.MmcssServiceStatus ?? "",
+            snapshot.HybridCpuDetected ? "hybrid" : "",
+            snapshot.SelfThrottleEligible ? "self-throttle" : "",
+            snapshot.IssueCount.ToString(CultureInfo.InvariantCulture)
+        });
+        lock (systemIntegrityLogLock)
+        {
+            if (String.Equals(signature, systemIntegrityLastLogSignature, StringComparison.Ordinal)) { return; }
+            systemIntegrityLastLogSignature = signature;
+        }
+        AppendOperationalLog("action=system-integrity-guard mode=" + SanitizeLogToken(snapshot.Mode) +
+            " state=" + SanitizeLogToken(snapshot.State) +
+            " mmcss=" + SanitizeLogToken(snapshot.MmcssServiceStatus) +
+            " responsiveness=" + snapshot.SystemResponsiveness.ToString(CultureInfo.InvariantCulture) +
+            " hybrid=" + snapshot.HybridCpuDetected.ToString().ToLowerInvariant() +
+            " selfThrottle=" + snapshot.SelfThrottleEligible.ToString().ToLowerInvariant() +
+            " issues=" + snapshot.IssueCount.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private static void SetCurrentProcessBackgroundMode(bool enabled, string reason)
+    {
+        lock (processBackgroundModeLock)
+        {
+            if (processBackgroundModeEnabled == enabled) { return; }
+            bool ok = SetPriorityClass(GetCurrentProcess(), enabled ? ProcessModeBackgroundBegin : ProcessModeBackgroundEnd);
+            if (ok)
+            {
+                processBackgroundModeEnabled = enabled;
+                AppendOperationalLog("action=low-impact-runtime state=" + (enabled ? "enabled" : "disabled") + " reason=" + SanitizeLogToken(reason));
+            }
+            else
+            {
+                AppendOperationalLog("action=low-impact-runtime status=failed state=" + (enabled ? "enabled" : "disabled") + " reason=" + SanitizeLogToken(reason) + " error=" + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture));
+            }
+        }
+    }
+
     private static List<string> BuildCoreServiceCapabilities()
     {
         return new List<string>
@@ -3819,7 +5742,16 @@ internal static class SmartBackgroundNap
             "publishSessionContext",
             "getSessionContext",
             "watchdog",
-            "scheduledTaskBridge"
+            "scheduledTaskBridge",
+            "memoryStabilityGuard.shadow",
+            "commitHeadroomGuard.v1",
+            "browserBurstShield.shadow",
+            "systemIntegrityGuard.shadow",
+            "mmcssIntegrityCheck.shadow",
+            "windowsTweakSanityScanner.shadow",
+            "systemOptimizationRecommendations.v1",
+            "hybridCpuSchedulerGuard.shadow",
+            "lowImpactRuntime.v1"
         };
     }
 
@@ -4109,7 +6041,7 @@ internal static class SmartBackgroundNap
         try
         {
             Directory.CreateDirectory(outputsPath);
-            AtomicWriteJsonMap(sessionAgentStatePath, observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
+            AtomicWriteTransientJsonMap(sessionAgentStatePath, observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
         }
         catch (Exception ex)
         {
@@ -4128,8 +6060,8 @@ internal static class SmartBackgroundNap
         try
         {
             if (!File.Exists(sessionAgentStatePath)) { return snapshot; }
-            IDictionary<string, object> root = LoadJsonMapWithRecovery(sessionAgentStatePath);
-            if (root == null || root.Count == 0) { return snapshot; }
+            IDictionary<string, object> root;
+            if (!TryReadJsonMapStrict(sessionAgentStatePath, out root) || root == null || root.Count == 0) { return snapshot; }
             IDictionary<string, object> foreground = ReadMapObject(root, "Foreground");
             snapshot.Available = true;
             snapshot.ProtocolVersion = ReadMapInt(root, "ProtocolVersion");
@@ -4232,6 +6164,60 @@ internal static class SmartBackgroundNap
         return payload;
     }
 
+    private static IDictionary<string, object> BuildSessionAgentPayloadFromObservation(IDictionary<string, object> observation)
+    {
+        IDictionary<string, object> root = observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Available"] = true;
+        payload["ProtocolVersion"] = Math.Max(CoreProtocolVersion, ReadMapInt(root, "ProtocolVersion"));
+        payload["AgentVersion"] = ReadMapString(root, "AgentVersion");
+        payload["State"] = ReadMapString(root, "State");
+        payload["Health"] = ReadMapString(root, "Health");
+        payload["Source"] = ReadMapString(root, "Source");
+        payload["SessionId"] = ReadMapInt(root, "SessionId");
+        payload["UserSid"] = ReadMapString(root, "UserSid");
+        payload["UserName"] = ReadMapString(root, "UserName");
+        payload["UpdatedAt"] = ReadMapString(root, "UpdatedAt");
+        payload["StateAgeSeconds"] = GetIsoAgeSeconds(ReadMapString(root, "UpdatedAt"));
+        payload["CorePublishedAt"] = ReadMapString(root, "CorePublishedAt");
+        payload["CorePublishStatus"] = ReadMapString(root, "CorePublishStatus");
+        payload["LastError"] = ReadMapString(root, "LastError");
+        payload["StatePath"] = sessionAgentStatePath;
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildSessionContextPayloadFromObservation(IDictionary<string, object> observation)
+    {
+        IDictionary<string, object> root = observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Context"] = ReadMapString(root, "Context");
+        payload["Confidence"] = ReadMapInt(root, "Confidence");
+        payload["Evidence"] = ReadMapStringList(root, "Evidence");
+        payload["IdleSeconds"] = ReadMapInt(root, "IdleSeconds");
+        payload["StreamingObserved"] = ReadMapBool(root, "StreamingObserved");
+        payload["StreamingProcessCount"] = ReadMapInt(root, "StreamingProcessCount");
+        payload["UpdatedAt"] = ReadMapString(root, "UpdatedAt");
+        payload["StateAgeSeconds"] = GetIsoAgeSeconds(ReadMapString(root, "UpdatedAt"));
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildSessionForegroundPayloadFromObservation(IDictionary<string, object> observation)
+    {
+        IDictionary<string, object> root = observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        IDictionary<string, object> foreground = ReadMapObject(root, "Foreground");
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["ProcessId"] = ReadMapInt(root, "ForegroundPid") > 0 ? ReadMapInt(root, "ForegroundPid") : ReadMapInt(foreground, "ProcessId");
+        payload["ProcessName"] = !String.IsNullOrWhiteSpace(ReadMapString(root, "ForegroundProcessName")) ? ReadMapString(root, "ForegroundProcessName") : ReadMapString(foreground, "ProcessName");
+        payload["ProcessStartTime"] = !String.IsNullOrWhiteSpace(ReadMapString(root, "ForegroundStartTime")) ? ReadMapString(root, "ForegroundStartTime") : ReadMapString(foreground, "ProcessStartTime");
+        payload["Path"] = !String.IsNullOrWhiteSpace(ReadMapString(root, "ForegroundPath")) ? ReadMapString(root, "ForegroundPath") : ReadMapString(foreground, "Path");
+        payload["HasWindow"] = ReadMapBool(root, "ForegroundHasWindow");
+        payload["Fullscreen"] = ReadMapBool(root, "ForegroundFullscreen");
+        payload["LikelyGame"] = ReadMapBool(root, "ForegroundIsGame");
+        payload["StreamingProcess"] = ReadMapBool(root, "ForegroundIsStreaming");
+        payload["Protected"] = ReadMapBool(root, "ForegroundIsProtected");
+        return payload;
+    }
+
     private static void MarkCorePipeListening(bool listening, string error)
     {
         lock (corePipeStateLock)
@@ -4314,6 +6300,8 @@ internal static class SmartBackgroundNap
         payload["NeedsAttention"] = service.NeedsAttention;
         payload["UpdatedAt"] = service.UpdatedAt ?? "";
         payload["StateAgeSeconds"] = service.StateAgeSeconds;
+        payload["MemoryStability"] = BuildMemoryStabilityPayload(service);
+        payload["SystemIntegrity"] = BuildSystemIntegrityPayload(service);
         return payload;
     }
 
@@ -4362,6 +6350,8 @@ internal static class SmartBackgroundNap
         payload["Session"] = BuildSessionAgentPayload(sessionAgent);
         payload["Context"] = BuildSessionContextPayload(sessionAgent);
         payload["Foreground"] = BuildSessionForegroundPayload(sessionAgent);
+        payload["MemoryStability"] = BuildMemoryStabilityPayload(service);
+        payload["SystemIntegrity"] = BuildSystemIntegrityPayload(service);
         payload["Events"] = BuildCoreEventsPayload(20);
         return payload;
     }
@@ -4389,15 +6379,62 @@ internal static class SmartBackgroundNap
 
     private static List<string> ReadCoreLogLines(string path, int maxLines)
     {
+        return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+            ? ReadOperationalLogLines(maxLines)
+            : ReadTailLines(path, maxLines);
+    }
+
+    private static List<string> ReadOperationalLogLines(int maxLines)
+    {
+        int limit = Math.Max(1, maxLines);
+        List<string> result = ReadTailLines(logPath, limit);
+        for (int archive = 1; archive <= OperationalLogArchiveCount && result.Count < limit; archive++)
+        {
+            List<string> older = ReadTailLines(logPath + "." + archive.ToString(CultureInfo.InvariantCulture), limit - result.Count);
+            if (older.Count > 0) { result.InsertRange(0, older); }
+        }
+        if (result.Count > limit) { result.RemoveRange(0, result.Count - limit); }
+        return result;
+    }
+
+    private static List<string> ReadTailLines(string path, int maxLines)
+    {
         List<string> result = new List<string>();
         try
         {
             if (!File.Exists(path)) { return result; }
-            string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-            int start = Math.Max(0, lines.Length - Math.Max(1, maxLines));
-            for (int i = start; i < lines.Length; i++)
+            int limit = Math.Max(1, Math.Min(20000, maxLines));
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                if (!String.IsNullOrWhiteSpace(lines[i])) { result.Add(lines[i]); }
+                long bytesToRead = Math.Min(stream.Length, LogTailMaxBytes);
+                if (bytesToRead <= 0) { return result; }
+                long startPosition = stream.Length - bytesToRead;
+                stream.Seek(startPosition, SeekOrigin.Begin);
+                byte[] buffer = new byte[(int)bytesToRead];
+                int totalRead = 0;
+                while (totalRead < buffer.Length)
+                {
+                    int read = stream.Read(buffer, totalRead, buffer.Length - totalRead);
+                    if (read <= 0) { break; }
+                    totalRead += read;
+                }
+
+                int offset = 0;
+                if (startPosition > 0)
+                {
+                    while (offset < totalRead && buffer[offset] != (byte)'\n') { offset++; }
+                    if (offset < totalRead) { offset++; }
+                }
+                while (offset < totalRead && (buffer[offset] & 0xC0) == 0x80) { offset++; }
+                if (offset >= totalRead) { return result; }
+
+                string text = utf8NoBom.GetString(buffer, offset, totalRead - offset).TrimStart('\uFEFF');
+                string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                for (int i = lines.Length - 1; i >= 0 && result.Count < limit; i--)
+                {
+                    if (!String.IsNullOrWhiteSpace(lines[i])) { result.Add(lines[i]); }
+                }
+                result.Reverse();
             }
         }
         catch
@@ -4439,7 +6476,6 @@ internal static class SmartBackgroundNap
         AddCorePipeAccessRule(security, WellKnownSidType.LocalSystemSid, PipeAccessRights.FullControl);
         AddCorePipeAccessRule(security, WellKnownSidType.BuiltinAdministratorsSid, PipeAccessRights.FullControl);
         AddCorePipeAccessRule(security, WellKnownSidType.InteractiveSid, PipeAccessRights.ReadWrite);
-        AddCorePipeAccessRule(security, WellKnownSidType.AuthenticatedUserSid, PipeAccessRights.ReadWrite);
         return security;
     }
 
@@ -4519,13 +6555,11 @@ internal static class SmartBackgroundNap
         accepted["CorePublishStatus"] = "accepted";
         accepted["PipeClientUser"] = clientUser ?? "";
 
-        WriteSessionAgentState(accepted);
-        SessionAgentSnapshot snapshot = LoadSessionAgentSnapshot();
         IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         payload["accepted"] = true;
-        payload["session"] = BuildSessionAgentPayload(snapshot);
-        payload["context"] = BuildSessionContextPayload(snapshot);
-        payload["foreground"] = BuildSessionForegroundPayload(snapshot);
+        payload["session"] = BuildSessionAgentPayloadFromObservation(accepted);
+        payload["context"] = BuildSessionContextPayloadFromObservation(accepted);
+        payload["foreground"] = BuildSessionForegroundPayloadFromObservation(accepted);
         return payload;
     }
 
@@ -4738,26 +6772,63 @@ internal static class SmartBackgroundNap
             while (!stopSignal.WaitOne(0))
             {
                 MarkCorePipeHeartbeat();
+                NamedPipeServerStream pipe = null;
                 try
                 {
-                    using (NamedPipeServerStream pipe = CreateCorePipeServerStream())
+                    pipe = CreateCorePipeServerStream();
+                    System.Threading.Tasks.Task wait = pipe.WaitForConnectionAsync();
+                    while (!wait.Wait(CorePipeConnectPollMilliseconds))
                     {
-                        System.Threading.Tasks.Task wait = pipe.WaitForConnectionAsync();
-                        while (!wait.Wait(CorePipeConnectPollMilliseconds))
-                        {
-                            if (stopSignal.WaitOne(0)) { return; }
-                            MarkCorePipeHeartbeat();
-                        }
-                        if (wait.IsFaulted && wait.Exception != null) { throw wait.Exception; }
-                        if (!pipe.IsConnected) { continue; }
-                        HandleCorePipeConnection(pipe, stopSignal);
+                        if (stopSignal.WaitOne(0)) { return; }
+                        MarkCorePipeHeartbeat();
                     }
+                    if (wait.IsFaulted && wait.Exception != null) { throw wait.Exception; }
+                    if (!pipe.IsConnected) { pipe.Dispose(); pipe = null; continue; }
+                    if (Volatile.Read(ref corePipeActiveConnections) >= CorePipeMaxConcurrentConnections)
+                    {
+                        IDictionary<string, object> busy = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                        busy["accepted"] = false;
+                        busy["protocolVersion"] = CoreProtocolVersion;
+                        busy["errorCode"] = "ipc_busy";
+                        busy["errorMessage"] = "Core IPC is busy. Try again.";
+                        try { WriteCorePipeMessage(pipe, busy); } catch { }
+                        pipe.Dispose();
+                        pipe = null;
+                        continue;
+                    }
+
+                    NamedPipeServerStream connectedPipe = pipe;
+                    pipe = null;
+                    Interlocked.Increment(ref corePipeActiveConnections);
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            using (connectedPipe)
+                            {
+                                HandleCorePipeConnection(connectedPipe, stopSignal);
+                            }
+                        }
+                        catch (Exception workerEx)
+                        {
+                            MarkCorePipeListening(true, workerEx.Message);
+                            AppendOperationalLog("action=core-ipc-connection status=failed detail=" + ShortTaskError(workerEx.Message));
+                        }
+                        finally
+                        {
+                            Interlocked.Decrement(ref corePipeActiveConnections);
+                        }
+                    });
                 }
                 catch (Exception ex)
                 {
                     MarkCorePipeListening(true, ex.Message);
                     AppendOperationalLog("action=core-ipc status=failed detail=" + ShortTaskError(ex.Message));
                     stopSignal.WaitOne(TimeSpan.FromSeconds(2));
+                }
+                finally
+                {
+                    if (pipe != null) { try { pipe.Dispose(); } catch { } }
                 }
             }
         }
@@ -4941,10 +7012,8 @@ internal static class SmartBackgroundNap
         try
         {
             if (!File.Exists(coreServiceStatePath)) { return snapshot; }
-            string json = File.ReadAllText(coreServiceStatePath, Encoding.UTF8);
-            if (String.IsNullOrWhiteSpace(json)) { return snapshot; }
-            IDictionary<string, object> root = JsonCompat.DeserializeObject(json);
-            if (root == null) { return snapshot; }
+            IDictionary<string, object> root;
+            if (!TryReadJsonMapStrict(coreServiceStatePath, out root) || root == null || root.Count == 0) { return snapshot; }
 
             snapshot.Available = true;
             snapshot.Installed = ReadMapBool(root, "Installed");
@@ -4973,6 +7042,111 @@ internal static class SmartBackgroundNap
             snapshot.IpcLastClientAt = ReadMapString(root, "IpcLastClientAt");
             snapshot.IpcLastCommand = ReadMapString(root, "IpcLastCommand");
             snapshot.IpcLastError = ReadMapString(root, "IpcLastError");
+            IDictionary<string, object> memoryStability = ReadMapObject(root, "MemoryStability");
+            snapshot.MemoryStabilityAvailable = ReadMapBool(memoryStability, "Available") || ReadMapBool(root, "MemoryStabilityAvailable");
+            snapshot.MemoryStabilityRelevant = ReadMapBool(memoryStability, "Relevant") || ReadMapBool(root, "MemoryStabilityRelevant");
+            snapshot.MemoryStabilityMode = ReadMapString(memoryStability, "Mode");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityMode)) { snapshot.MemoryStabilityMode = ReadMapString(root, "MemoryStabilityMode"); }
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityMode)) { snapshot.MemoryStabilityMode = MemoryStabilityGuardMode; }
+            snapshot.MemoryStabilityState = ReadMapString(memoryStability, "State");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityState)) { snapshot.MemoryStabilityState = ReadMapString(root, "MemoryStabilityState"); }
+            snapshot.MemoryStabilitySummary = ReadMapString(memoryStability, "Summary");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilitySummary)) { snapshot.MemoryStabilitySummary = ReadMapString(root, "MemoryStabilitySummary"); }
+            snapshot.MemoryStabilityDetail = ReadMapString(memoryStability, "Detail");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityDetail)) { snapshot.MemoryStabilityDetail = ReadMapString(root, "MemoryStabilityDetail"); }
+            snapshot.MemoryStabilityMemoryLoad = ReadMapInt(memoryStability, "MemoryLoad");
+            if (snapshot.MemoryStabilityMemoryLoad <= 0) { snapshot.MemoryStabilityMemoryLoad = ReadMapInt(root, "MemoryStabilityMemoryLoad"); }
+            snapshot.MemoryStabilityAvailablePhysicalMB = ReadMapDouble(memoryStability, "AvailablePhysicalMB");
+            if (snapshot.MemoryStabilityAvailablePhysicalMB <= 0) { snapshot.MemoryStabilityAvailablePhysicalMB = ReadMapDouble(root, "MemoryStabilityAvailablePhysicalMB"); }
+            snapshot.MemoryStabilityTotalPhysicalMB = ReadMapDouble(memoryStability, "TotalPhysicalMB");
+            if (snapshot.MemoryStabilityTotalPhysicalMB <= 0) { snapshot.MemoryStabilityTotalPhysicalMB = ReadMapDouble(root, "MemoryStabilityTotalPhysicalMB"); }
+            snapshot.MemoryStabilityCommitUsedMB = ReadMapDouble(memoryStability, "CommitUsedMB");
+            if (snapshot.MemoryStabilityCommitUsedMB <= 0) { snapshot.MemoryStabilityCommitUsedMB = ReadMapDouble(root, "MemoryStabilityCommitUsedMB"); }
+            snapshot.MemoryStabilityCommitLimitMB = ReadMapDouble(memoryStability, "CommitLimitMB");
+            if (snapshot.MemoryStabilityCommitLimitMB <= 0) { snapshot.MemoryStabilityCommitLimitMB = ReadMapDouble(root, "MemoryStabilityCommitLimitMB"); }
+            snapshot.MemoryStabilityCommitHeadroomMB = ReadMapDouble(memoryStability, "CommitHeadroomMB");
+            if (snapshot.MemoryStabilityCommitHeadroomMB <= 0) { snapshot.MemoryStabilityCommitHeadroomMB = ReadMapDouble(root, "MemoryStabilityCommitHeadroomMB"); }
+            snapshot.MemoryStabilityCommitHeadroomPercent = ReadMapInt(memoryStability, "CommitHeadroomPercent");
+            if (snapshot.MemoryStabilityCommitHeadroomPercent <= 0) { snapshot.MemoryStabilityCommitHeadroomPercent = ReadMapInt(root, "MemoryStabilityCommitHeadroomPercent"); }
+            snapshot.MemoryStabilityPagefileStatus = ReadMapString(memoryStability, "PagefileStatus");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityPagefileStatus)) { snapshot.MemoryStabilityPagefileStatus = ReadMapString(root, "MemoryStabilityPagefileStatus"); }
+            snapshot.MemoryStabilityPagefileLimited = ReadMapBool(memoryStability, "PagefileLimited") || ReadMapBool(root, "MemoryStabilityPagefileLimited");
+            snapshot.MemoryStabilityLowMemorySignal = ReadMapBool(memoryStability, "LowMemorySignal") || ReadMapBool(root, "MemoryStabilityLowMemorySignal");
+            snapshot.MemoryStabilityBrowserBurstRecommended = ReadMapBool(memoryStability, "BrowserBurstRecommended") || ReadMapBool(root, "MemoryStabilityBrowserBurstRecommended");
+            snapshot.MemoryStabilityTopProcess = ReadMapString(memoryStability, "TopProcess");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityTopProcess)) { snapshot.MemoryStabilityTopProcess = ReadMapString(root, "MemoryStabilityTopProcess"); }
+            snapshot.MemoryStabilityTopProcessPid = ReadMapInt(memoryStability, "TopProcessPid");
+            if (snapshot.MemoryStabilityTopProcessPid <= 0) { snapshot.MemoryStabilityTopProcessPid = ReadMapInt(root, "MemoryStabilityTopProcessPid"); }
+            snapshot.MemoryStabilityTopProcessPrivateMB = ReadMapDouble(memoryStability, "TopProcessPrivateMB");
+            if (snapshot.MemoryStabilityTopProcessPrivateMB <= 0) { snapshot.MemoryStabilityTopProcessPrivateMB = ReadMapDouble(root, "MemoryStabilityTopProcessPrivateMB"); }
+            snapshot.MemoryStabilityTopProcessWorkingSetMB = ReadMapDouble(memoryStability, "TopProcessWorkingSetMB");
+            if (snapshot.MemoryStabilityTopProcessWorkingSetMB <= 0) { snapshot.MemoryStabilityTopProcessWorkingSetMB = ReadMapDouble(root, "MemoryStabilityTopProcessWorkingSetMB"); }
+            snapshot.MemoryStabilityBrowserProcessCount = ReadMapInt(memoryStability, "BrowserProcessCount");
+            if (snapshot.MemoryStabilityBrowserProcessCount <= 0) { snapshot.MemoryStabilityBrowserProcessCount = ReadMapInt(root, "MemoryStabilityBrowserProcessCount"); }
+            snapshot.MemoryStabilityBrowserPrivateMB = ReadMapDouble(memoryStability, "BrowserPrivateMB");
+            if (snapshot.MemoryStabilityBrowserPrivateMB <= 0) { snapshot.MemoryStabilityBrowserPrivateMB = ReadMapDouble(root, "MemoryStabilityBrowserPrivateMB"); }
+            snapshot.MemoryStabilityBrowserWorkingSetMB = ReadMapDouble(memoryStability, "BrowserWorkingSetMB");
+            if (snapshot.MemoryStabilityBrowserWorkingSetMB <= 0) { snapshot.MemoryStabilityBrowserWorkingSetMB = ReadMapDouble(root, "MemoryStabilityBrowserWorkingSetMB"); }
+            snapshot.MemoryStabilityBrowserBurstState = ReadMapString(memoryStability, "BrowserBurstState");
+            if (String.IsNullOrWhiteSpace(snapshot.MemoryStabilityBrowserBurstState)) { snapshot.MemoryStabilityBrowserBurstState = ReadMapString(root, "MemoryStabilityBrowserBurstState"); }
+            snapshot.MemoryStabilityHeavyRecentProcessCount = ReadMapInt(memoryStability, "HeavyRecentProcessCount");
+            if (snapshot.MemoryStabilityHeavyRecentProcessCount <= 0) { snapshot.MemoryStabilityHeavyRecentProcessCount = ReadMapInt(root, "MemoryStabilityHeavyRecentProcessCount"); }
+            snapshot.MemoryStabilitySignals = ReadMapStringList(memoryStability, "Signals");
+            if (snapshot.MemoryStabilitySignals.Count <= 0) { snapshot.MemoryStabilitySignals = ReadMapStringList(root, "MemoryStabilitySignals"); }
+            IDictionary<string, object> systemIntegrity = ReadMapObject(root, "SystemIntegrity");
+            snapshot.SystemIntegrityAvailable = ReadMapBool(systemIntegrity, "Available") || ReadMapBool(root, "SystemIntegrityAvailable");
+            snapshot.SystemIntegrityRelevant = ReadMapBool(systemIntegrity, "Relevant") || ReadMapBool(root, "SystemIntegrityRelevant");
+            snapshot.SystemIntegrityMode = ReadMapString(systemIntegrity, "Mode");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityMode)) { snapshot.SystemIntegrityMode = ReadMapString(root, "SystemIntegrityMode"); }
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityMode)) { snapshot.SystemIntegrityMode = SystemIntegrityGuardMode; }
+            snapshot.SystemIntegrityState = ReadMapString(systemIntegrity, "State");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityState)) { snapshot.SystemIntegrityState = ReadMapString(root, "SystemIntegrityState"); }
+            snapshot.SystemIntegritySummary = ReadMapString(systemIntegrity, "Summary");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegritySummary)) { snapshot.SystemIntegritySummary = ReadMapString(root, "SystemIntegritySummary"); }
+            snapshot.SystemIntegrityDetail = ReadMapString(systemIntegrity, "Detail");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityDetail)) { snapshot.SystemIntegrityDetail = ReadMapString(root, "SystemIntegrityDetail"); }
+            snapshot.SystemIntegrityBackupAvailable = ReadMapBool(systemIntegrity, "BackupAvailable") || ReadMapBool(root, "SystemIntegrityBackupAvailable");
+            snapshot.SystemIntegrityMmcssServiceRunning = ReadMapBool(systemIntegrity, "MmcssServiceRunning") || ReadMapBool(root, "SystemIntegrityMmcssServiceRunning");
+            snapshot.SystemIntegrityMmcssServiceStatus = ReadMapString(systemIntegrity, "MmcssServiceStatus");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityMmcssServiceStatus)) { snapshot.SystemIntegrityMmcssServiceStatus = ReadMapString(root, "SystemIntegrityMmcssServiceStatus"); }
+            snapshot.SystemIntegritySystemResponsiveness = ReadMapInt(systemIntegrity, "SystemResponsiveness");
+            if (snapshot.SystemIntegritySystemResponsiveness == 0 && ReadMapInt(root, "SystemIntegritySystemResponsiveness") != 0) { snapshot.SystemIntegritySystemResponsiveness = ReadMapInt(root, "SystemIntegritySystemResponsiveness"); }
+            snapshot.SystemIntegritySystemResponsivenessState = ReadMapString(systemIntegrity, "SystemResponsivenessState");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegritySystemResponsivenessState)) { snapshot.SystemIntegritySystemResponsivenessState = ReadMapString(root, "SystemIntegritySystemResponsivenessState"); }
+            snapshot.SystemIntegritySystemResponsivenessDetail = ReadMapString(systemIntegrity, "SystemResponsivenessDetail");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegritySystemResponsivenessDetail)) { snapshot.SystemIntegritySystemResponsivenessDetail = ReadMapString(root, "SystemIntegritySystemResponsivenessDetail"); }
+            snapshot.SystemIntegrityHybridCpuDetected = ReadMapBool(systemIntegrity, "HybridCpuDetected") || ReadMapBool(root, "SystemIntegrityHybridCpuDetected");
+            snapshot.SystemIntegrityLogicalProcessorCount = ReadMapInt(systemIntegrity, "LogicalProcessorCount");
+            if (snapshot.SystemIntegrityLogicalProcessorCount <= 0) { snapshot.SystemIntegrityLogicalProcessorCount = ReadMapInt(root, "SystemIntegrityLogicalProcessorCount"); }
+            snapshot.SystemIntegrityHybridSchedulerState = ReadMapString(systemIntegrity, "HybridSchedulerState");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityHybridSchedulerState)) { snapshot.SystemIntegrityHybridSchedulerState = ReadMapString(root, "SystemIntegrityHybridSchedulerState"); }
+            snapshot.SystemIntegrityHybridSchedulerDetail = ReadMapString(systemIntegrity, "HybridSchedulerDetail");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegrityHybridSchedulerDetail)) { snapshot.SystemIntegrityHybridSchedulerDetail = ReadMapString(root, "SystemIntegrityHybridSchedulerDetail"); }
+            snapshot.SystemIntegritySelfThrottleEligible = ReadMapBool(systemIntegrity, "SelfThrottleEligible") || ReadMapBool(root, "SystemIntegritySelfThrottleEligible");
+            snapshot.SystemIntegritySelfThrottleState = ReadMapString(systemIntegrity, "SelfThrottleState");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegritySelfThrottleState)) { snapshot.SystemIntegritySelfThrottleState = ReadMapString(root, "SystemIntegritySelfThrottleState"); }
+            snapshot.SystemIntegritySelfThrottleDetail = ReadMapString(systemIntegrity, "SelfThrottleDetail");
+            if (String.IsNullOrWhiteSpace(snapshot.SystemIntegritySelfThrottleDetail)) { snapshot.SystemIntegritySelfThrottleDetail = ReadMapString(root, "SystemIntegritySelfThrottleDetail"); }
+            snapshot.SystemIntegrityIssueCount = ReadMapInt(systemIntegrity, "IssueCount");
+            if (snapshot.SystemIntegrityIssueCount <= 0) { snapshot.SystemIntegrityIssueCount = ReadMapInt(root, "SystemIntegrityIssueCount"); }
+            snapshot.SystemIntegrityRecommendationCount = ReadMapInt(systemIntegrity, "RecommendationCount");
+            if (snapshot.SystemIntegrityRecommendationCount <= 0) { snapshot.SystemIntegrityRecommendationCount = ReadMapInt(root, "SystemIntegrityRecommendationCount"); }
+            snapshot.SystemIntegritySafeRecommendationCount = ReadMapInt(systemIntegrity, "SafeRecommendationCount");
+            if (snapshot.SystemIntegritySafeRecommendationCount <= 0) { snapshot.SystemIntegritySafeRecommendationCount = ReadMapInt(root, "SystemIntegritySafeRecommendationCount"); }
+            snapshot.SystemIntegrityOptionalRecommendationCount = ReadMapInt(systemIntegrity, "OptionalRecommendationCount");
+            if (snapshot.SystemIntegrityOptionalRecommendationCount <= 0) { snapshot.SystemIntegrityOptionalRecommendationCount = ReadMapInt(root, "SystemIntegrityOptionalRecommendationCount"); }
+            snapshot.SystemIntegrityExperimentalRecommendationCount = ReadMapInt(systemIntegrity, "ExperimentalRecommendationCount");
+            if (snapshot.SystemIntegrityExperimentalRecommendationCount <= 0) { snapshot.SystemIntegrityExperimentalRecommendationCount = ReadMapInt(root, "SystemIntegrityExperimentalRecommendationCount"); }
+            snapshot.SystemIntegrityRestartRecommendationCount = ReadMapInt(systemIntegrity, "RestartRecommendationCount");
+            if (snapshot.SystemIntegrityRestartRecommendationCount <= 0) { snapshot.SystemIntegrityRestartRecommendationCount = ReadMapInt(root, "SystemIntegrityRestartRecommendationCount"); }
+            snapshot.SystemIntegrityApplyBlockedRecommendationCount = ReadMapInt(systemIntegrity, "ApplyBlockedRecommendationCount");
+            if (snapshot.SystemIntegrityApplyBlockedRecommendationCount <= 0) { snapshot.SystemIntegrityApplyBlockedRecommendationCount = ReadMapInt(root, "SystemIntegrityApplyBlockedRecommendationCount"); }
+            snapshot.SystemIntegrityRecommendations = ReadMapDictionaryList(systemIntegrity, "Recommendations");
+            if (snapshot.SystemIntegrityRecommendations.Count <= 0) { snapshot.SystemIntegrityRecommendations = ReadMapDictionaryList(root, "SystemIntegrityRecommendations"); }
+            snapshot.SystemIntegritySignals = ReadMapStringList(systemIntegrity, "Signals");
+            if (snapshot.SystemIntegritySignals.Count <= 0) { snapshot.SystemIntegritySignals = ReadMapStringList(root, "SystemIntegritySignals"); }
+            snapshot.SystemIntegrityIssues = ReadMapStringList(systemIntegrity, "Issues");
+            if (snapshot.SystemIntegrityIssues.Count <= 0) { snapshot.SystemIntegrityIssues = ReadMapStringList(root, "SystemIntegrityIssues"); }
             snapshot.StateAgeSeconds = GetIsoAgeSeconds(snapshot.UpdatedAt);
             if (snapshot.LoopSeconds <= 0) { snapshot.LoopSeconds = CoreServiceLoopSeconds; }
             if (snapshot.ProtocolVersion <= 0) { snapshot.ProtocolVersion = CoreProtocolVersion; }
@@ -5054,11 +7228,15 @@ internal static class SmartBackgroundNap
             state["Detail"] = result == null ? "" : ShortTaskError(result.Output);
             if (!String.IsNullOrWhiteSpace(source)) { state["Source"] = source; }
             SessionAgentSnapshot sessionAgent = LoadSessionAgentSnapshot();
+            MemoryStabilitySnapshot memoryStability = BuildMemoryStabilitySnapshot(sessionAgent, source);
+            ApplyMemoryStabilitySnapshot(state, memoryStability);
+            SystemIntegritySnapshot systemIntegrity = BuildSystemIntegritySnapshot(sessionAgent, source);
+            ApplySystemIntegritySnapshot(state, systemIntegrity);
             state["SessionAgent"] = BuildSessionAgentPayload(sessionAgent);
             state["SessionContext"] = BuildSessionContextPayload(sessionAgent);
             state["SessionForeground"] = BuildSessionForegroundPayload(sessionAgent);
             state["UpdatedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-            AtomicWriteJsonMap(coreServiceStatePath, state);
+            AtomicWriteTransientJsonMap(coreServiceStatePath, state);
         }
         catch (Exception ex)
         {
@@ -5244,7 +7422,22 @@ internal static class SmartBackgroundNap
 
     private static RunResult InstallStartup(bool allowElevatedRepair)
     {
-        if (allowElevatedRepair && !IsCurrentProcessElevated() && !IsTaskInstalled(TrayTaskName))
+        if (IsTaskInstalled(TrayTaskName))
+        {
+            RemoveStartupRegistry();
+            return new RunResult(0, "Tray startup is already enabled through Task Scheduler.");
+        }
+
+        RunResult registryResult = EnableStartupRegistry();
+        if (registryResult.ExitCode == 0 && IsStartupRegistryInstalled())
+        {
+            AppendOperationalLog("action=install-startup status=OK source=current-user-registry");
+            return new RunResult(0, "Smart Nap will start with Windows for the current user.");
+        }
+
+        // Keep the scheduled-task path only as a compatibility fallback when the
+        // documented current-user Run key is unavailable on a managed machine.
+        if (allowElevatedRepair && !IsCurrentProcessElevated())
         {
             RunResult elevated = RunElevatedInstallComplete();
             if (IsTaskInstalled(TrayTaskName))
@@ -5262,12 +7455,8 @@ internal static class SmartBackgroundNap
             return result.ExitCode == 0 ? result : new RunResult(0, "Tray startup enabled through Task Scheduler.");
         }
 
-        RunResult fallback = EnableStartupRegistry();
-        if (fallback.ExitCode == 0)
-        {
-            return new RunResult(0, "Tray startup enabled for the current user. " + (result.ExitCode == 0 ? "Task Scheduler unavailable." : ShortTaskError(result.Output)));
-        }
-        return new RunResult(1, "Nao consegui configurar a inicializacao automatica neste usuario. Abra o Smart Nap como administrador e tente novamente.");
+        string detail = registryResult.ExitCode == 0 ? ShortTaskError(result.Output) : ShortTaskError(registryResult.Output);
+        return new RunResult(1, "Nao consegui configurar a inicializacao automatica neste usuario. " + detail);
     }
     private static RunResult UninstallStartup()
     {
@@ -5402,8 +7591,6 @@ internal static class SmartBackgroundNap
         bool running = IsCoreServiceRunning();
         if (running && engineRefresh.ExitCode == 0)
         {
-            try { RunCoreServicePass("post-install-verify"); } catch { }
-            WriteCoreServiceState("Running", "InstallVerify", new RunResult(0, "Setup verified."), IsTaskInstalled(AutoTaskName), false, GetFileAgeSeconds(scorePath), CoreServiceStalePassSeconds, "install-verify");
             AppendOperationalLog("action=install-verify status=OK sessionAgentStart=" + agentStart.ExitCode.ToString(CultureInfo.InvariantCulture));
             return new RunResult(0, "Smart Nap services are installed and running.");
         }
@@ -5690,8 +7877,8 @@ internal static class SmartBackgroundNap
         try
         {
             if (string.IsNullOrEmpty(logPath) || !File.Exists(logPath)) { return false; }
-            string[] lines = File.ReadAllLines(logPath, Encoding.UTF8);
-            for (int i = lines.Length - 1; i >= 0; i--)
+            List<string> lines = ReadOperationalLogLines(5000);
+            for (int i = lines.Count - 1; i >= 0; i--)
             {
                 if (lines[i].IndexOf("action=learning", StringComparison.OrdinalIgnoreCase) < 0) { continue; }
                 string raw = ExtractLogToken(lines[i], "enabled");
@@ -5999,7 +8186,7 @@ internal static class SmartBackgroundNap
         {
             string path = Path.Combine(outputsPath, "background-nap-learning-latest.json");
             if (!File.Exists(path)) { return 0; }
-            IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+            IDictionary<string, object> root = LoadJsonMapWithRecovery(path);
             object items = null;
             System.Collections.IEnumerable enumerable = root != null && root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
             if (enumerable == null || items is string) { return 0; }
@@ -6036,7 +8223,7 @@ internal static class SmartBackgroundNap
         {
             string path = Path.Combine(outputsPath, "background-nap-behavior-latest.json");
             if (!File.Exists(path)) { return 0; }
-            IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+            IDictionary<string, object> root = LoadJsonMapWithRecovery(path);
             object items = null;
             System.Collections.IEnumerable enumerable = root != null && root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
             if (enumerable == null || items is string) { return 0; }
@@ -6389,7 +8576,7 @@ internal static class SmartBackgroundNap
         report.AppendLine("Security model: " + securityModelPath);
         report.AppendLine("Source: " + GitHubUrl);
 
-        File.WriteAllText(safetyReportPath, report.ToString(), Encoding.UTF8);
+        AtomicWriteAllText(safetyReportPath, report.ToString(), Encoding.UTF8, false);
         return safetyReportPath;
     }
 
@@ -6402,20 +8589,8 @@ internal static class SmartBackgroundNap
                 return "No log yet.";
             }
 
-            string last = "";
-            using (FileStream stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (StreamReader reader = new StreamReader(stream))
-            {
-                string line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (!String.IsNullOrWhiteSpace(line))
-                    {
-                        last = line;
-                    }
-                }
-            }
-
+            List<string> lines = ReadOperationalLogLines(1);
+            string last = lines.Count > 0 ? lines[lines.Count - 1] : "";
             return String.IsNullOrWhiteSpace(last) ? "No log yet." : last;
         }
         catch (Exception ex)
@@ -6433,21 +8608,15 @@ internal static class SmartBackgroundNap
                 return "No log yet.";
             }
 
-            string last = "";
-            using (FileStream stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (StreamReader reader = new StreamReader(stream))
+            List<string> lines = ReadOperationalLogLines(5000);
+            for (int index = lines.Count - 1; index >= 0; index--)
             {
-                string line;
-                while ((line = reader.ReadLine()) != null)
+                if (lines[index].IndexOf("action=apply", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    if (line.IndexOf("action=apply", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        last = line;
-                    }
+                    return lines[index];
                 }
             }
-
-            return String.IsNullOrWhiteSpace(last) ? "No log yet." : last;
+            return "No log yet.";
         }
         catch (Exception ex)
         {
@@ -6510,7 +8679,7 @@ internal static class SmartBackgroundNap
             Directory.CreateDirectory(outputsPath);
             if (!File.Exists(scorePath))
             {
-                File.WriteAllText(scorePath, "{ \"Items\": [] }", Encoding.UTF8);
+                AtomicWriteAllText(scorePath, "{ \"Items\": [] }", Encoding.UTF8);
             }
             OpenExternal(scorePath);
         }
@@ -6963,6 +9132,7 @@ internal static class SmartBackgroundNap
 #if NET9_0_OR_GREATER
         private readonly WpfDashboardHost dashboardHost;
 #else
+        private readonly ContextMenuStrip trayMenu;
         private ModernMainWindow mainWindow;
 #endif
         private readonly Form dispatchForm;
@@ -6977,16 +9147,16 @@ internal static class SmartBackgroundNap
         private System.Windows.Forms.Timer trayTelemetryTimer;
         private System.Windows.Forms.Timer energyIdleGuardTimer;
         private System.Windows.Forms.Timer localAutoEngineTimer;
-        private bool localAutoEngineBusy;
+        private int localAutoEngineGate;
         private DateTime lastLocalAutoEngineRunAt = DateTime.MinValue;
         private DateTime lastTrayTelemetryRefreshAt = DateTime.MinValue;
         private string lastTrayTelemetryText = "";
         private int lastForegroundPid;
-        private bool foregroundRestoreBusy;
-        private bool processStartRadarBusy;
+        private int foregroundRestoreGate;
+        private int processStartRadarGate;
         private readonly HashSet<int> processStartRadarSeenPids = new HashSet<int>();
         private DateTime lastForegroundRestoreAt = DateTime.MinValue;
-        private bool reactiveApplyBusy;
+        private int reactiveApplyGate;
         private DateTime lastReactiveApplyAt = DateTime.MinValue;
         private DateTime lastGameRadarSweepAt = DateTime.MinValue;
         private int lastReactiveApplyPid;
@@ -6999,12 +9169,32 @@ internal static class SmartBackgroundNap
             notifyIcon.Icon = LoadIcon();
             notifyIcon.Text = AppName + ": active";
             notifyIcon.Visible = true;
-            ContextMenuStrip trayMenu = BuildMenu();
-            trayMenu.Opening += delegate { UpdateTrayTelemetryText(true); };
+#if NET9_0_OR_GREATER
+            dashboardHost = new WpfDashboardHost(delegate
+            {
+                if (uiContext != null)
+                {
+                    uiContext.Post(delegate {  }, null);
+                }
+            });
+            notifyIcon.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                UpdateTrayTelemetryText(true);
+                if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right) { ShowTrayFlyout(); }
+            };
+#else
+            trayMenu = BuildMenu();
             notifyIcon.ContextMenuStrip = trayMenu;
+            notifyIcon.MouseClick += delegate { UpdateTrayTelemetryText(true); };
+            notifyIcon.MouseDown += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right || trayMenu.Visible) { return; }
+                PopulateTrayMenu(trayMenu);
+                UpdateTrayTelemetryText(true);
+            };
+#endif
             notifyIcon.DoubleClick += delegate { ShowMainWindow(); };
             notifyIcon.MouseMove += delegate { RefreshTrayTelemetryFromHover(); };
-            notifyIcon.MouseClick += delegate { UpdateTrayTelemetryText(true); };
 
             dispatchForm = new Form();
             dispatchForm.ShowInTaskbar = false;
@@ -7016,15 +9206,7 @@ internal static class SmartBackgroundNap
             dispatchForm.Text = "";
             dispatchForm.Show();
 
-#if NET9_0_OR_GREATER
-            dashboardHost = new WpfDashboardHost(delegate
-            {
-                if (uiContext != null)
-                {
-                    uiContext.Post(delegate {  }, null);
-                }
-            });
-#else
+#if !NET9_0_OR_GREATER
             mainWindow = CreateMainWindow();
 #endif
 
@@ -7076,109 +9258,791 @@ internal static class SmartBackgroundNap
         private static Color AccentRose { get { return Color.FromArgb(255, 93, 120); } }
         private static Color AccentNeutral { get { return Color.FromArgb(137, 156, 184); } }
 
+        private const int SystemTrayMenuWidth = 364;
+        private const int SystemTrayItemWidth = 348;
+        private const int SystemTraySubmenuWidth = 318;
+
         private ContextMenuStrip BuildMenu()
         {
             ContextMenuStrip menu = new ContextMenuStrip();
-            menu.ShowImageMargin = false;
-            menu.ShowCheckMargin = true;
+            menu.Name = "SmartNapSystemTrayMenu";
             menu.AutoClose = true;
             menu.AutoSize = true;
-            menu.Padding = new Padding(4, 5, 4, 5);
+            menu.DropShadowEnabled = true;
+            menu.ShowImageMargin = false;
+            menu.ShowCheckMargin = false;
+            menu.ImageScalingSize = new Size(18, 18);
+            menu.MinimumSize = new Size(SystemTrayMenuWidth, 0);
+            menu.Padding = new Padding(8);
             menu.Margin = Padding.Empty;
-            menu.BackColor = TrayBg;
-            menu.ForeColor = TrayText;
-            menu.Renderer = new SmartNapCompactTrayRenderer();
+            menu.Font = new Font("Segoe UI Variable Text", 9.2f, FontStyle.Regular);
+            ApplySystemTrayTheme(menu, CreateSystemTrayPalette());
             PopulateTrayMenu(menu);
-            menu.Opening += delegate
-            {
-                PopulateTrayMenu(menu);
-                UpdateTrayTelemetryText(true);
-            };
+            menu.Opening += delegate { UpdateTrayTelemetryText(true); };
+            menu.Opened += delegate { ApplyNativeTrayWindow(menu); };
             return menu;
         }
 
         private void PopulateTrayMenu(ContextMenuStrip menu)
         {
             menu.SuspendLayout();
-            menu.Items.Clear();
+            DisposeTrayMenuItems(menu.Items);
+
+            SystemTrayPalette palette = CreateSystemTrayPalette();
+            ApplySystemTrayTheme(menu, palette);
+
             string mode = GetSessionMode();
             bool motorOn = IsAutomaticEngineEnabled();
             bool startupOn = IsStartupInstalled();
             bool learningOn = IsSmartLearningEnabled();
             bool zeroPingOn = IsNetworkUdpGuardEnabled();
             bool updateAutoOn = LoadAutoUpdateChecks();
-            PowerPlanSnapshot plan = GetActivePowerPlan();
-            string planName = plan == null || String.IsNullOrWhiteSpace(plan.Name) ? "Plano nao identificado" : plan.Name;
 
-            AddPlainTrayLabel(menu, "Smart Nap", true);
-            AddPlainTrayLabel(menu, (motorOn ? "Motor ativo" : "Motor pausado") + " | " + DisplaySessionMode(mode), false);
-            AddPlainTrayLabel(menu, BuildCompactTrayTelemetryText(), false);
-            AddPlainTrayLabel(menu, "Energia: " + TrimTrayText(planName, 42), false);
-            menu.Items.Add(new ToolStripSeparator());
+            AddModernTrayHeader(
+                menu,
+                palette,
+                "Smart Nap",
+                (motorOn ? "Motor ativo" : "Motor pausado") + " - " + DisplaySessionMode(mode),
+                TrimTrayText(BuildCompactTrayTelemetryText(), 58),
+                notifyIcon.Icon,
+                motorOn);
 
-            AddPlainTrayItem(menu, "Abrir painel", false, delegate { ShowMainWindow(); });
-            AddPlainTrayItem(menu, "Otimizar agora", false, delegate { RunFromTray("Otimizar agora", RunApplyNow); });
-            AddPlainTrayItem(menu, motorOn ? "Pausar motor" : "Retomar motor", motorOn, delegate { RunFromTray(motorOn ? "Motor pausado" : "Motor iniciado", motorOn ? (Func<RunResult>)UninstallAutomatic : InstallAutomatic); });
-            menu.Items.Add(new ToolStripSeparator());
+            AddModernTraySeparator(menu);
+            AddModernTrayItem(menu.Items, palette, "Abrir Smart Nap", "Painel principal", "open", delegate { ShowMainWindow(); }, false, false, false, false);
+            AddModernTrayItem(menu.Items, palette, "Otimizar agora", "Passe imediato", "optimize", delegate { RunFromTray("Otimizar agora", RunApplyNow); }, false, true, false, false);
+            AddModernTrayItem(
+                menu.Items,
+                palette,
+                motorOn ? "Pausar motor" : "Retomar motor",
+                motorOn ? "Ativo" : "Pausado",
+                motorOn ? "pause" : "play",
+                delegate { RunFromTray(motorOn ? "Motor pausado" : "Motor iniciado", motorOn ? (Func<RunResult>)UninstallAutomatic : InstallAutomatic); },
+                false,
+                false,
+                false,
+                true);
 
-            AddPlainTrayLabel(menu, "Modo do motor", false);
-            AddPlainModeTrayItem(menu, "Auto", "Auto", mode, "keep");
-            AddPlainModeTrayItem(menu, "Jogos", "Gaming", mode, "keep");
-            AddPlainModeTrayItem(menu, "Competitivo", "Competitive", mode, "keep");
-            AddPlainModeTrayItem(menu, "Live / Streamer", "Streamer", mode, "keep");
-            AddPlainModeTrayItem(menu, "Trabalho", "Work", mode, "keep");
-            AddPlainModeTrayItem(menu, "Foco", "Focus", mode, "keep");
-            menu.Items.Add(new ToolStripSeparator());
+            AddModernTraySeparator(menu);
 
-            AddPlainTrayLabel(menu, "Recursos", false);
-            AddPlainTrayItem(menu, zeroPingOn ? "Zero Ping ligado" : "Zero Ping desligado", zeroPingOn, delegate { RunFromTray(zeroPingOn ? "Zero Ping desligado" : "Zero Ping ligado", delegate { return SetNetworkUdpGuardEnabled(!zeroPingOn); }); });
-            AddPlainTrayItem(menu, learningOn ? "Smart Learning ligado" : "Smart Learning desligado", learningOn, delegate { RunFromTray(learningOn ? "Smart Learning desligado" : "Smart Learning ligado", delegate { return SetSmartLearningEnabled(!learningOn); }); });
-            AddPlainTrayItem(menu, startupOn ? "Inicia com Windows" : "Não inicia com Windows", startupOn, delegate { RunFromTray(startupOn ? "Inicialização desligada" : "Inicialização ligada", startupOn ? (Func<RunResult>)UninstallStartup : InstallStartup); });
-            AddPlainTrayItem(menu, updateAutoOn ? "Updates automáticos ligados" : "Updates automáticos desligados", updateAutoOn, delegate { SaveAutoUpdateChecks(!updateAutoOn); UpdateTrayTelemetryText(true); });
-            AddPlainTrayItem(menu, "Baixar atualização oficial", false, delegate { OpenLatestDownload(); });
-            menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem modes = AddModernTraySubmenu(menu.Items, palette, "Modo da sessão", DisplaySessionMode(mode), "mode");
+            AddModernModeTrayItem(modes, palette, "Auto", "Auto", mode, "auto");
+            AddModernModeTrayItem(modes, palette, "Jogos", "Gaming", mode, "game");
+            AddModernModeTrayItem(modes, palette, "Competitivo", "Competitive", mode, "competitive");
+            AddModernModeTrayItem(modes, palette, "Live", "Streamer", mode, "live");
+            AddModernModeTrayItem(modes, palette, "Trabalho", "Work", mode, "work");
+            AddModernModeTrayItem(modes, palette, "Foco", "Focus", mode, "focus");
 
-            AddPlainTrayItem(menu, "Sair do Smart Nap", false, delegate { ExitFromTray(); });
-            menu.ResumeLayout();
+            int activeResources = (zeroPingOn ? 1 : 0) + (learningOn ? 1 : 0);
+            ToolStripMenuItem resources = AddModernTraySubmenu(menu.Items, palette, "Recursos do motor", activeResources.ToString(CultureInfo.CurrentCulture) + " de 2 ativos", "resources");
+            AddModernTrayItem(
+                resources.DropDownItems,
+                palette,
+                "Zero Ping",
+                zeroPingOn ? "Ligado" : "Desligado",
+                "network",
+                delegate { RunFromTray(zeroPingOn ? "Zero Ping desligado" : "Zero Ping ligado", delegate { return SetNetworkUdpGuardEnabled(!zeroPingOn); }); },
+                zeroPingOn,
+                false,
+                false,
+                true);
+            AddModernTrayItem(
+                resources.DropDownItems,
+                palette,
+                "Smart Learning",
+                learningOn ? "Ligado" : "Desligado",
+                "learning",
+                delegate { RunFromTray(learningOn ? "Smart Learning desligado" : "Smart Learning ligado", delegate { return SetSmartLearningEnabled(!learningOn); }); },
+                learningOn,
+                false,
+                false,
+                true);
+
+            ToolStripMenuItem preferences = AddModernTraySubmenu(menu.Items, palette, "Preferências", startupOn ? "Inicia com Windows" : "Inicialização manual", "preferences");
+            AddModernTrayItem(
+                preferences.DropDownItems,
+                palette,
+                "Iniciar com o Windows",
+                startupOn ? "Ligado" : "Desligado",
+                "startup",
+                delegate { RunFromTray(startupOn ? "Inicialização desligada" : "Inicialização ligada", startupOn ? (Func<RunResult>)UninstallStartup : InstallStartup); },
+                startupOn,
+                false,
+                false,
+                true);
+            AddModernTrayItem(
+                preferences.DropDownItems,
+                palette,
+                "Buscar atualizações automaticamente",
+                updateAutoOn ? "Ligado" : "Desligado",
+                "update",
+                delegate { SaveAutoUpdateChecks(!updateAutoOn); UpdateTrayTelemetryText(true); },
+                updateAutoOn,
+                false,
+                false,
+                true);
+            AddModernTrayItem(preferences.DropDownItems, palette, "Baixar atualização oficial", "GitHub Releases", "download", delegate { OpenLatestDownload(); }, false, false, false, false);
+
+            AddModernTraySeparator(menu);
+            AddModernTrayItem(menu.Items, palette, "Sair do Smart Nap", "", "exit", delegate { ExitFromTray(); }, false, false, true, false);
+            menu.ResumeLayout(true);
         }
 
-        private void AddPlainTrayLabel(ContextMenuStrip menu, string text, bool title)
+        private void AddModernModeTrayItem(ToolStripMenuItem parent, SystemTrayPalette palette, string label, string mode, string currentMode, string glyph)
         {
-            ToolStripMenuItem item = new ToolStripMenuItem(text);
-            item.Enabled = false;
-            item.AutoSize = false;
-            item.Size = new Size(310, title ? 30 : 24);
-            item.Margin = Padding.Empty;
-            item.Padding = new Padding(8, 0, 8, 0);
-            item.BackColor = TrayBg;
-            item.ForeColor = title ? Color.White : TrayMuted;
-            item.Font = new Font("Segoe UI Variable Text", title ? 10.4f : 8.4f, title ? FontStyle.Bold : FontStyle.Regular);
-            menu.Items.Add(item);
+            bool active = String.Equals(NormalizeSessionMode(currentMode), NormalizeSessionMode(mode), StringComparison.OrdinalIgnoreCase);
+            AddModernTrayItem(
+                parent.DropDownItems,
+                palette,
+                label,
+                active ? "Atual" : "",
+                glyph,
+                delegate { RunFromTray("Modo " + label, delegate { return SetSessionMode(mode, "keep"); }); },
+                active,
+                false,
+                false,
+                active);
         }
 
-        private ToolStripMenuItem AddPlainTrayItem(ContextMenuStrip menu, string text, bool active, Action action)
+        private static SystemTrayPalette CreateSystemTrayPalette()
         {
-            ToolStripMenuItem item = new ToolStripMenuItem(text);
-            item.Checked = active;
-            item.AutoSize = false;
-            item.Size = new Size(310, 30);
-            item.Margin = Padding.Empty;
-            item.Padding = new Padding(8, 0, 8, 0);
-            item.BackColor = TrayBg;
-            item.ForeColor = active ? Color.White : TrayText;
-            item.Font = new Font("Segoe UI Variable Text", 9.1f, active ? FontStyle.Bold : FontStyle.Regular);
-            item.Click += delegate { action(); };
-            menu.Items.Add(item);
+            bool light = String.Equals(ResolveWindowThemeMode(uiThemeMode), "light", StringComparison.OrdinalIgnoreCase);
+            return light ? SystemTrayPalette.Light() : SystemTrayPalette.Dark();
+        }
+
+        private static void ApplySystemTrayTheme(ContextMenuStrip menu, SystemTrayPalette palette)
+        {
+            menu.BackColor = palette.Background;
+            menu.ForeColor = palette.Text;
+            menu.Renderer = new SmartNapSystemTrayRenderer(palette);
+        }
+
+        private static void DisposeTrayMenuItems(ToolStripItemCollection items)
+        {
+            List<ToolStripItem> stale = new List<ToolStripItem>();
+            foreach (ToolStripItem item in items)
+            {
+                stale.Add(item);
+            }
+            items.Clear();
+            foreach (ToolStripItem item in stale)
+            {
+                try { item.Dispose(); } catch { }
+            }
+        }
+
+        private static void AddModernTrayHeader(ContextMenuStrip menu, SystemTrayPalette palette, string title, string status, string telemetry, Icon icon, bool healthy)
+        {
+            SystemTrayHeaderVisual visual = new SystemTrayHeaderVisual(title, status, telemetry, icon, healthy);
+            ToolStripLabel header = new ToolStripLabel();
+            header.Name = "SmartNapSystemTrayHeader";
+            header.Tag = visual;
+            header.Text = "";
+            header.AutoSize = false;
+            header.Size = new Size(SystemTrayItemWidth, 76);
+            header.Margin = new Padding(0, 0, 0, 5);
+            header.Padding = Padding.Empty;
+            header.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            header.AccessibleName = visual.Title;
+            header.AccessibleDescription = visual.Status + ". " + visual.Telemetry;
+            menu.Items.Add(header);
+        }
+
+        private static void AddModernTraySeparator(ContextMenuStrip menu)
+        {
+            ToolStripSeparator separator = new ToolStripSeparator();
+            separator.Margin = new Padding(8, 5, 8, 5);
+            menu.Items.Add(separator);
+        }
+
+        private static ToolStripMenuItem AddModernTraySubmenu(ToolStripItemCollection items, SystemTrayPalette palette, string text, string detail, string glyph)
+        {
+            ToolStripMenuItem item = AddModernTrayItem(items, palette, text, detail, glyph, null, false, false, false, false);
+            ConfigureModernTrayDropDown(item.DropDown, palette);
             return item;
         }
 
-        private void AddPlainModeTrayItem(ContextMenuStrip menu, string label, string mode, string currentMode, string energyChoice)
+        private static ToolStripMenuItem AddModernTrayItem(
+            ToolStripItemCollection items,
+            SystemTrayPalette palette,
+            string text,
+            string detail,
+            string glyph,
+            Action action,
+            bool active,
+            bool emphasized,
+            bool destructive,
+            bool statusDetail)
         {
-            bool active = String.Equals(NormalizeSessionMode(currentMode), NormalizeSessionMode(mode), StringComparison.OrdinalIgnoreCase);
-            AddPlainTrayItem(menu, label, active, delegate
+            Color accent = palette.Accent;
+            if (destructive)
             {
-                RunFromTray("Modo " + label, delegate { return SetSessionMode(mode, energyChoice); });
-            });
+                accent = palette.Danger;
+            }
+            else if (String.Equals(glyph, "pause", StringComparison.OrdinalIgnoreCase))
+            {
+                accent = palette.Success;
+            }
+            else if (String.Equals(glyph, "play", StringComparison.OrdinalIgnoreCase))
+            {
+                accent = palette.Warning;
+            }
+            else if (active && (String.Equals(glyph, "network", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(glyph, "learning", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(glyph, "startup", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(glyph, "update", StringComparison.OrdinalIgnoreCase)))
+            {
+                accent = palette.Success;
+            }
+
+            SystemTrayItemVisual visual = new SystemTrayItemVisual(detail, accent, active, emphasized, destructive, statusDetail);
+            ToolStripMenuItem item = new ToolStripMenuItem(text);
+            item.Name = "SmartNapTrayItem_" + Regex.Replace(text ?? "Item", "[^A-Za-z0-9]+", "_").Trim('_');
+            item.Tag = visual;
+            item.AutoSize = false;
+            item.Margin = new Padding(0, 1, 0, 1);
+            item.Padding = new Padding(10, 0, 12, 0);
+            item.DisplayStyle = ToolStripItemDisplayStyle.ImageAndText;
+            item.ImageScaling = ToolStripItemImageScaling.None;
+            item.TextImageRelation = TextImageRelation.ImageBeforeText;
+            item.ImageAlign = ContentAlignment.MiddleLeft;
+            item.TextAlign = ContentAlignment.MiddleLeft;
+            item.Font = new Font("Segoe UI Variable Text", 9.2f, emphasized ? FontStyle.Bold : FontStyle.Regular);
+            item.ForeColor = destructive ? palette.Danger : palette.Text;
+            item.BackColor = palette.Background;
+            item.ToolTipText = String.IsNullOrWhiteSpace(detail) ? text : text + " - " + detail;
+            item.AccessibleDescription = detail ?? "";
+
+            Color iconColor = emphasized || active || destructive || statusDetail ? accent : palette.SecondaryText;
+            item.Image = CreateSystemTrayGlyph(iconColor, glyph);
+            if (action != null)
+            {
+                item.Click += delegate { action(); };
+            }
+
+            items.Add(item);
+            bool nested = item.OwnerItem != null;
+            item.Size = new Size(nested ? SystemTraySubmenuWidth : SystemTrayItemWidth, nested ? 36 : 38);
+            item.Margin = nested ? new Padding(7, 0, 7, 0) : new Padding(8, 0, 8, 0);
+            return item;
+        }
+
+        private static void ConfigureModernTrayDropDown(ToolStripDropDown dropDown, SystemTrayPalette palette)
+        {
+            if (dropDown == null) { return; }
+            dropDown.AutoClose = true;
+            dropDown.AutoSize = true;
+            dropDown.DropShadowEnabled = true;
+            dropDown.Padding = new Padding(7);
+            dropDown.MinimumSize = new Size(SystemTraySubmenuWidth + 14, 0);
+            dropDown.BackColor = palette.Background;
+            dropDown.ForeColor = palette.Text;
+            dropDown.Font = new Font("Segoe UI Variable Text", 9.1f, FontStyle.Regular);
+            dropDown.Renderer = new SmartNapSystemTrayRenderer(palette);
+            ToolStripDropDownMenu menu = dropDown as ToolStripDropDownMenu;
+            if (menu != null)
+            {
+                menu.ShowImageMargin = false;
+                menu.ShowCheckMargin = false;
+                menu.ImageScalingSize = new Size(18, 18);
+            }
+            dropDown.Opened += delegate { ApplyNativeTrayWindow(dropDown); };
+        }
+
+        private static void ApplyNativeTrayWindow(ToolStrip dropDown)
+        {
+            if (dropDown == null || !dropDown.IsHandleCreated) { return; }
+            const int DwmWindowCornerPreference = 33;
+            const int DwmWindowCornerRound = 2;
+            TryDwmSetWindowAttribute(dropDown.Handle, DwmWindowCornerPreference, DwmWindowCornerRound);
+        }
+
+        private static Bitmap CreateSystemTrayGlyph(Color color, string glyph)
+        {
+            const int size = 18;
+            Bitmap bitmap = new Bitmap(size, size);
+            using (Graphics graphics = Graphics.FromImage(bitmap))
+            using (Pen pen = new Pen(color, 1.6f))
+            using (SolidBrush fill = new SolidBrush(color))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                string key = String.IsNullOrWhiteSpace(glyph) ? "dot" : glyph.Trim().ToLowerInvariant();
+
+                if (key == "open")
+                {
+                    using (GraphicsPath window = RoundedRect(new RectangleF(2.5f, 3.5f, 13f, 11f), 2.5f)) { graphics.DrawPath(pen, window); }
+                    graphics.DrawLine(pen, 3.5f, 6.5f, 14.5f, 6.5f);
+                }
+                else if (key == "optimize")
+                {
+                    graphics.FillPolygon(fill, new PointF[] { new PointF(10.5f, 1.8f), new PointF(4.5f, 9.4f), new PointF(8.6f, 9.4f), new PointF(6.9f, 16.1f), new PointF(13.8f, 7.2f), new PointF(9.8f, 7.2f) });
+                }
+                else if (key == "pause")
+                {
+                    graphics.DrawLine(pen, 6.4f, 4.2f, 6.4f, 13.8f);
+                    graphics.DrawLine(pen, 11.6f, 4.2f, 11.6f, 13.8f);
+                }
+                else if (key == "play")
+                {
+                    graphics.FillPolygon(fill, new PointF[] { new PointF(6.2f, 3.8f), new PointF(14f, 9f), new PointF(6.2f, 14.2f) });
+                }
+                else if (key == "mode")
+                {
+                    graphics.DrawLine(pen, 3f, 5f, 15f, 5f);
+                    graphics.DrawLine(pen, 3f, 9f, 15f, 9f);
+                    graphics.DrawLine(pen, 3f, 13f, 15f, 13f);
+                    graphics.FillEllipse(fill, 6f, 3f, 4f, 4f);
+                    graphics.FillEllipse(fill, 11f, 7f, 4f, 4f);
+                    graphics.FillEllipse(fill, 4f, 11f, 4f, 4f);
+                }
+                else if (key == "resources" || key == "learning")
+                {
+                    graphics.DrawLine(pen, 9f, 2.5f, 9f, 15.5f);
+                    graphics.DrawLine(pen, 2.5f, 9f, 15.5f, 9f);
+                    graphics.DrawLine(pen, 4.4f, 4.4f, 13.6f, 13.6f);
+                    graphics.DrawLine(pen, 13.6f, 4.4f, 4.4f, 13.6f);
+                }
+                else if (key == "preferences")
+                {
+                    graphics.DrawEllipse(pen, 4f, 4f, 10f, 10f);
+                    graphics.DrawEllipse(pen, 7f, 7f, 4f, 4f);
+                    graphics.DrawLine(pen, 9f, 1.8f, 9f, 4f);
+                    graphics.DrawLine(pen, 9f, 14f, 9f, 16.2f);
+                    graphics.DrawLine(pen, 1.8f, 9f, 4f, 9f);
+                    graphics.DrawLine(pen, 14f, 9f, 16.2f, 9f);
+                }
+                else if (key == "network" || key == "competitive")
+                {
+                    graphics.DrawEllipse(pen, 4f, 4f, 10f, 10f);
+                    graphics.DrawEllipse(pen, 7f, 7f, 4f, 4f);
+                    graphics.DrawLine(pen, 9f, 1.5f, 9f, 4f);
+                    graphics.DrawLine(pen, 9f, 14f, 9f, 16.5f);
+                    graphics.DrawLine(pen, 1.5f, 9f, 4f, 9f);
+                    graphics.DrawLine(pen, 14f, 9f, 16.5f, 9f);
+                }
+                else if (key == "startup")
+                {
+                    graphics.DrawArc(pen, 3.5f, 3.5f, 11f, 11f, -55, 290);
+                    graphics.DrawLine(pen, 9f, 2f, 9f, 8.2f);
+                }
+                else if (key == "update")
+                {
+                    graphics.DrawArc(pen, 3.2f, 3.2f, 11.6f, 11.6f, 35, 285);
+                    graphics.DrawLine(pen, 13.1f, 3.1f, 14.9f, 6.2f);
+                    graphics.DrawLine(pen, 14.9f, 6.2f, 11.4f, 6.4f);
+                }
+                else if (key == "download")
+                {
+                    graphics.DrawLine(pen, 9f, 2.5f, 9f, 11f);
+                    graphics.DrawLine(pen, 5.8f, 8.1f, 9f, 11.3f);
+                    graphics.DrawLine(pen, 12.2f, 8.1f, 9f, 11.3f);
+                    graphics.DrawLine(pen, 4f, 15f, 14f, 15f);
+                }
+                else if (key == "game")
+                {
+                    using (GraphicsPath controller = RoundedRect(new RectangleF(2.4f, 5f, 13.2f, 8.3f), 3.4f)) { graphics.DrawPath(pen, controller); }
+                    graphics.DrawLine(pen, 5.2f, 9.1f, 8f, 9.1f);
+                    graphics.DrawLine(pen, 6.6f, 7.7f, 6.6f, 10.5f);
+                    graphics.FillEllipse(fill, 11.4f, 7.7f, 1.8f, 1.8f);
+                }
+                else if (key == "live")
+                {
+                    using (GraphicsPath screen = RoundedRect(new RectangleF(2.5f, 3f, 13f, 10f), 2.2f)) { graphics.DrawPath(pen, screen); }
+                    graphics.DrawLine(pen, 6f, 15.5f, 12f, 15.5f);
+                    graphics.DrawLine(pen, 9f, 13f, 9f, 15.5f);
+                }
+                else if (key == "work")
+                {
+                    using (GraphicsPath bag = RoundedRect(new RectangleF(2.7f, 5.5f, 12.6f, 9f), 2.2f)) { graphics.DrawPath(pen, bag); }
+                    graphics.DrawLine(pen, 6.4f, 5.5f, 6.4f, 3.6f);
+                    graphics.DrawLine(pen, 11.6f, 5.5f, 11.6f, 3.6f);
+                    graphics.DrawLine(pen, 6.4f, 3.6f, 11.6f, 3.6f);
+                }
+                else if (key == "focus")
+                {
+                    graphics.DrawArc(pen, 3.5f, 2.4f, 11f, 13f, 70, 245);
+                    graphics.DrawArc(pen, 6.5f, 2.2f, 8f, 12f, 92, 198);
+                }
+                else if (key == "auto")
+                {
+                    graphics.DrawLine(pen, 9f, 2.5f, 9f, 15.5f);
+                    graphics.DrawLine(pen, 2.5f, 9f, 15.5f, 9f);
+                    graphics.FillEllipse(fill, 7f, 7f, 4f, 4f);
+                }
+                else if (key == "exit")
+                {
+                    graphics.DrawArc(pen, 3.4f, 3.7f, 11.2f, 11.2f, -50, 280);
+                    graphics.DrawLine(pen, 9f, 1.8f, 9f, 8.4f);
+                }
+                else
+                {
+                    graphics.FillEllipse(fill, 6.5f, 6.5f, 5f, 5f);
+                }
+            }
+            return bitmap;
+        }
+
+        private sealed class SystemTrayPalette
+        {
+            public bool IsLight { get; private set; }
+            public Color Background { get; private set; }
+            public Color Surface { get; private set; }
+            public Color Hover { get; private set; }
+            public Color Pressed { get; private set; }
+            public Color Text { get; private set; }
+            public Color SecondaryText { get; private set; }
+            public Color Border { get; private set; }
+            public Color Separator { get; private set; }
+            public Color Accent { get; private set; }
+            public Color AccentSoft { get; private set; }
+            public Color AccentBorder { get; private set; }
+            public Color Success { get; private set; }
+            public Color SuccessSoft { get; private set; }
+            public Color Warning { get; private set; }
+            public Color Danger { get; private set; }
+            public Color DangerSoft { get; private set; }
+
+            private SystemTrayPalette() { }
+
+            public static SystemTrayPalette Light()
+            {
+                return new SystemTrayPalette
+                {
+                    IsLight = true,
+                    Background = Color.FromArgb(247, 247, 249),
+                    Surface = Color.FromArgb(255, 255, 255),
+                    Hover = Color.FromArgb(234, 234, 238),
+                    Pressed = Color.FromArgb(224, 224, 229),
+                    Text = Color.FromArgb(29, 29, 31),
+                    SecondaryText = Color.FromArgb(100, 100, 106),
+                    Border = Color.FromArgb(214, 214, 219),
+                    Separator = Color.FromArgb(224, 224, 228),
+                    Accent = Color.FromArgb(0, 122, 255),
+                    AccentSoft = Color.FromArgb(226, 239, 255),
+                    AccentBorder = Color.FromArgb(156, 203, 255),
+                    Success = Color.FromArgb(36, 138, 61),
+                    SuccessSoft = Color.FromArgb(228, 245, 233),
+                    Warning = Color.FromArgb(198, 106, 0),
+                    Danger = Color.FromArgb(215, 0, 21),
+                    DangerSoft = Color.FromArgb(255, 232, 235)
+                };
+            }
+
+            public static SystemTrayPalette Dark()
+            {
+                return new SystemTrayPalette
+                {
+                    IsLight = false,
+                    Background = Color.FromArgb(28, 28, 30),
+                    Surface = Color.FromArgb(36, 36, 38),
+                    Hover = Color.FromArgb(48, 48, 51),
+                    Pressed = Color.FromArgb(58, 58, 61),
+                    Text = Color.FromArgb(245, 245, 247),
+                    SecondaryText = Color.FromArgb(174, 174, 178),
+                    Border = Color.FromArgb(65, 65, 69),
+                    Separator = Color.FromArgb(58, 58, 62),
+                    Accent = Color.FromArgb(10, 132, 255),
+                    AccentSoft = Color.FromArgb(29, 54, 80),
+                    AccentBorder = Color.FromArgb(48, 103, 158),
+                    Success = Color.FromArgb(48, 209, 88),
+                    SuccessSoft = Color.FromArgb(29, 65, 39),
+                    Warning = Color.FromArgb(255, 159, 10),
+                    Danger = Color.FromArgb(255, 69, 58),
+                    DangerSoft = Color.FromArgb(76, 34, 32)
+                };
+            }
+        }
+
+        private sealed class SystemTrayItemVisual
+        {
+            public string Detail { get; private set; }
+            public Color Accent { get; private set; }
+            public bool Active { get; private set; }
+            public bool Emphasized { get; private set; }
+            public bool Destructive { get; private set; }
+            public bool HighlightDetail { get; private set; }
+
+            public SystemTrayItemVisual(string detail, Color accent, bool active, bool emphasized, bool destructive, bool highlightDetail)
+            {
+                Detail = detail ?? "";
+                Accent = accent;
+                Active = active;
+                Emphasized = emphasized;
+                Destructive = destructive;
+                HighlightDetail = highlightDetail;
+            }
+        }
+
+        private sealed class SystemTrayHeaderVisual
+        {
+            public readonly string Title;
+            public readonly string Status;
+            public readonly string Telemetry;
+            public readonly Icon Icon;
+            public readonly bool Healthy;
+
+            public SystemTrayHeaderVisual(string title, string status, string telemetry, Icon icon, bool healthy)
+            {
+                Title = title ?? "Smart Nap";
+                Status = status ?? "";
+                Telemetry = telemetry ?? "";
+                Icon = icon;
+                Healthy = healthy;
+            }
+        }
+
+        private sealed class SmartNapSystemTrayRenderer : ToolStripProfessionalRenderer
+        {
+            private readonly SystemTrayPalette palette;
+
+            public SmartNapSystemTrayRenderer(SystemTrayPalette palette) : base(new SmartNapSystemTrayColorTable(palette))
+            {
+                this.palette = palette;
+                RoundedEdges = true;
+            }
+
+            protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.Clear(palette.Background);
+                RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(1f, e.ToolStrip.Width - 1f), Math.Max(1f, e.ToolStrip.Height - 1f));
+                using (GraphicsPath path = RoundedRect(rect, 14f))
+                using (SolidBrush fill = new SolidBrush(palette.Background))
+                {
+                    e.Graphics.FillPath(fill, path);
+                }
+            }
+
+            protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(1f, e.ToolStrip.Width - 1f), Math.Max(1f, e.ToolStrip.Height - 1f));
+                using (GraphicsPath path = RoundedRect(rect, 14f))
+                using (Pen border = new Pen(palette.Border, 1f))
+                {
+                    e.Graphics.DrawPath(border, path);
+                }
+            }
+
+            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+            {
+                using (SolidBrush fill = new SolidBrush(palette.Background))
+                {
+                    e.Graphics.FillRectangle(fill, e.AffectedBounds);
+                }
+            }
+
+            protected override void OnRenderLabelBackground(ToolStripItemRenderEventArgs e)
+            {
+                SystemTrayHeaderVisual header = e.Item.Tag as SystemTrayHeaderVisual;
+                if (header == null)
+                {
+                    base.OnRenderLabelBackground(e);
+                    return;
+                }
+
+                DrawSystemTrayHeader(e.Graphics, e.Item, header);
+            }
+
+            protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+            {
+                if (e.Image == null) { return; }
+                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                Rectangle imageRect = new Rectangle(14, Math.Max(0, (e.Item.Height - 18) / 2), 18, 18);
+                e.Graphics.DrawImage(e.Image, imageRect);
+            }
+
+            protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+            {
+                ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+                if (item == null || !item.Enabled) { return; }
+                SystemTrayItemVisual visual = item.Tag as SystemTrayItemVisual;
+                bool hot = item.Selected || item.Pressed;
+                bool active = visual != null && visual.Active;
+                bool emphasized = visual != null && visual.Emphasized;
+                bool destructive = visual != null && visual.Destructive;
+                if (!hot && !active && !emphasized) { return; }
+
+                Color fillColor = palette.Hover;
+                Color borderColor = Color.Transparent;
+                if (item.Pressed)
+                {
+                    fillColor = destructive ? palette.DangerSoft : palette.Pressed;
+                }
+                else if (hot)
+                {
+                    fillColor = destructive ? palette.DangerSoft : palette.Hover;
+                }
+                else if (emphasized)
+                {
+                    fillColor = palette.AccentSoft;
+                    borderColor = palette.AccentBorder;
+                }
+                else if (active)
+                {
+                    fillColor = visual.Accent == palette.Success ? palette.SuccessSoft : palette.AccentSoft;
+                }
+
+                RectangleF rect = new RectangleF(2.5f, 1.5f, Math.Max(16f, item.Width - 5f), Math.Max(16f, item.Height - 3f));
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath path = RoundedRect(rect, 9f))
+                using (SolidBrush fill = new SolidBrush(fillColor))
+                {
+                    e.Graphics.FillPath(fill, path);
+                    if (borderColor.A > 0)
+                    {
+                        using (Pen border = new Pen(borderColor, 1f))
+                        {
+                            e.Graphics.DrawPath(border, path);
+                        }
+                    }
+                }
+
+                if (active)
+                {
+                    DrawActiveCheck(e.Graphics, item, visual.Accent);
+                }
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                ToolStripMenuItem item = e.Item as ToolStripMenuItem;
+                if (item == null)
+                {
+                    base.OnRenderItemText(e);
+                    return;
+                }
+
+                SystemTrayItemVisual visual = item.Tag as SystemTrayItemVisual;
+                string detail = visual == null ? "" : visual.Detail;
+                bool hasSubmenu = item.DropDownItems.Count > 0;
+                bool active = visual != null && visual.Active;
+                int left = Math.Max(e.TextRectangle.Left, 42);
+                int right = item.Width - 13 - (hasSubmenu ? 18 : 0) - (active ? 22 : 0);
+                int detailWidth = 0;
+                using (Font detailFont = new Font("Segoe UI Variable Text", 8.1f, FontStyle.Regular))
+                {
+                    if (!String.IsNullOrWhiteSpace(detail))
+                    {
+                        detailWidth = Math.Min(132, TextRenderer.MeasureText(e.Graphics, detail, detailFont, new Size(132, item.Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width);
+                        Rectangle detailRect = new Rectangle(Math.Max(left + 60, right - detailWidth), 0, detailWidth, item.Height);
+                        Color detailColor = visual != null && visual.HighlightDetail ? visual.Accent : palette.SecondaryText;
+                        TextRenderer.DrawText(e.Graphics, detail, detailFont, detailRect, detailColor, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                    }
+                }
+
+                int mainRight = String.IsNullOrWhiteSpace(detail) ? right : right - detailWidth - 10;
+                Rectangle mainRect = new Rectangle(left, 0, Math.Max(42, mainRight - left), item.Height);
+                Color textColor = visual != null && visual.Destructive ? palette.Danger : palette.Text;
+                TextRenderer.DrawText(e.Graphics, item.Text, item.Font, mainRect, textColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            }
+
+            protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+            {
+                int y = e.Item.Height / 2;
+                using (Pen line = new Pen(palette.Separator, 1f))
+                {
+                    e.Graphics.DrawLine(line, 12, y, Math.Max(12, e.Item.Width - 12), y);
+                }
+            }
+
+            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int centerX = e.ArrowRectangle.Left + (e.ArrowRectangle.Width / 2);
+                int centerY = e.ArrowRectangle.Top + (e.ArrowRectangle.Height / 2);
+                using (Pen arrow = new Pen(palette.SecondaryText, 1.5f))
+                {
+                    arrow.StartCap = LineCap.Round;
+                    arrow.EndCap = LineCap.Round;
+                    e.Graphics.DrawLine(arrow, centerX - 2, centerY - 4, centerX + 2, centerY);
+                    e.Graphics.DrawLine(arrow, centerX + 2, centerY, centerX - 2, centerY + 4);
+                }
+            }
+
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+            }
+
+            private void DrawSystemTrayHeader(Graphics graphics, ToolStripItem item, SystemTrayHeaderVisual header)
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                RectangleF panelRect = new RectangleF(1f, 1f, Math.Max(1f, item.Width - 2f), Math.Max(1f, item.Height - 2f));
+                using (GraphicsPath path = RoundedRect(panelRect, 13f))
+                using (SolidBrush fill = new SolidBrush(palette.Surface))
+                using (Pen border = new Pen(palette.Border, 1f))
+                {
+                    graphics.FillPath(fill, path);
+                    graphics.DrawPath(border, path);
+                }
+
+                if (header.Icon != null)
+                {
+                    graphics.DrawIcon(header.Icon, new Rectangle(13, 18, 38, 38));
+                }
+
+                int textX = header.Icon == null ? 15 : 61;
+                using (Font titleFont = new Font("Segoe UI Variable Display", 11.2f, FontStyle.Bold))
+                using (Font statusFont = new Font("Segoe UI Variable Text", 8.9f, FontStyle.Bold))
+                using (Font telemetryFont = new Font("Segoe UI Variable Text", 8.0f, FontStyle.Regular))
+                using (SolidBrush statusDot = new SolidBrush(header.Healthy ? palette.Success : palette.Warning))
+                {
+                    TextRenderer.DrawText(graphics, header.Title, titleFont, new Rectangle(textX, 11, item.Width - textX - 14, 22), palette.Text, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                    graphics.FillEllipse(statusDot, textX, 38, 7, 7);
+                    TextRenderer.DrawText(graphics, header.Status, statusFont, new Rectangle(textX + 13, 33, item.Width - textX - 27, 18), header.Healthy ? palette.Success : palette.Warning, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                    TextRenderer.DrawText(graphics, header.Telemetry, telemetryFont, new Rectangle(textX, 53, item.Width - textX - 14, 16), palette.SecondaryText, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                }
+            }
+
+            private static void DrawActiveCheck(Graphics graphics, ToolStripMenuItem item, Color color)
+            {
+                int arrowInset = item.DropDownItems.Count > 0 ? 18 : 0;
+                Rectangle rect = new Rectangle(item.Width - 28 - arrowInset, (item.Height - 14) / 2, 14, 14);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush soft = new SolidBrush(Color.FromArgb(36, color)))
+                using (Pen border = new Pen(Color.FromArgb(190, color), 1f))
+                using (Pen check = new Pen(color, 1.7f))
+                {
+                    graphics.FillEllipse(soft, rect);
+                    graphics.DrawEllipse(border, rect);
+                    check.StartCap = LineCap.Round;
+                    check.EndCap = LineCap.Round;
+                    graphics.DrawLines(check, new Point[]
+                    {
+                        new Point(rect.Left + 3, rect.Top + 7),
+                        new Point(rect.Left + 6, rect.Top + 10),
+                        new Point(rect.Left + 11, rect.Top + 4)
+                    });
+                }
+            }
+        }
+
+        private sealed class SmartNapSystemTrayColorTable : ProfessionalColorTable
+        {
+            private readonly SystemTrayPalette palette;
+
+            public SmartNapSystemTrayColorTable(SystemTrayPalette palette)
+            {
+                this.palette = palette;
+                UseSystemColors = false;
+            }
+
+            public override Color ToolStripDropDownBackground { get { return palette.Background; } }
+            public override Color ImageMarginGradientBegin { get { return palette.Background; } }
+            public override Color ImageMarginGradientMiddle { get { return palette.Background; } }
+            public override Color ImageMarginGradientEnd { get { return palette.Background; } }
+            public override Color MenuBorder { get { return palette.Border; } }
+            public override Color MenuItemBorder { get { return palette.AccentBorder; } }
+            public override Color MenuItemSelected { get { return palette.Hover; } }
+            public override Color MenuItemSelectedGradientBegin { get { return palette.Hover; } }
+            public override Color MenuItemSelectedGradientEnd { get { return palette.Hover; } }
+            public override Color MenuItemPressedGradientBegin { get { return palette.Pressed; } }
+            public override Color MenuItemPressedGradientEnd { get { return palette.Pressed; } }
+            public override Color SeparatorDark { get { return palette.Separator; } }
+            public override Color SeparatorLight { get { return palette.Separator; } }
         }
 
         private void AddTrayHeader(ContextMenuStrip menu, string title, string subtitle, Icon icon)
@@ -7545,6 +10409,11 @@ internal static class SmartBackgroundNap
                 localAutoEngineTimer = null;
             }
             try { showDashboardEvent.Set(); } catch { }
+#if !NET9_0_OR_GREATER
+            try { trayMenu.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { }
+            try { notifyIcon.ContextMenuStrip = null; } catch { }
+            try { trayMenu.Dispose(); } catch { }
+#endif
             notifyIcon.Visible = false;
             notifyIcon.Dispose();
             try { dispatchForm.Close(); } catch { }
@@ -7556,6 +10425,94 @@ internal static class SmartBackgroundNap
 #endif
             Application.Exit();
         }
+
+#if NET9_0_OR_GREATER
+        private TrayFlyoutModel BuildTrayFlyoutModel()
+        {
+            TrayFlyoutModel model = new TrayFlyoutModel();
+            model.SessionMode = GetSessionMode();
+            model.SessionModeLabel = DisplaySessionMode(model.SessionMode);
+            model.MotorOn = IsAutomaticEngineEnabled();
+            model.StartupOn = IsStartupInstalled();
+            model.LearningOn = IsSmartLearningEnabled();
+            model.ZeroPingOn = IsNetworkUdpGuardEnabled();
+            model.UpdateAutoOn = LoadAutoUpdateChecks();
+            model.Telemetry = TrimTrayText(BuildCompactTrayTelemetryText(), 72);
+            model.ThemeMode = uiThemeMode;
+            return model;
+        }
+
+        private void ShowTrayFlyout()
+        {
+            dashboardHost.ShowTrayFlyout(BuildTrayFlyoutModel(), delegate(string commandId)
+            {
+                Action run = delegate { ExecuteTrayFlyoutCommand(commandId); };
+                if (uiContext != null)
+                {
+                    uiContext.Post(delegate { run(); }, null);
+                    return;
+                }
+                try
+                {
+                    if (dispatchForm != null && dispatchForm.IsHandleCreated)
+                    {
+                        dispatchForm.BeginInvoke(run);
+                        return;
+                    }
+                }
+                catch
+                {
+                }
+                run();
+            });
+        }
+
+        private void ExecuteTrayFlyoutCommand(string commandId)
+        {
+            if (String.IsNullOrWhiteSpace(commandId)) { return; }
+            if (String.Equals(commandId, "open", StringComparison.OrdinalIgnoreCase)) { ShowMainWindow(); return; }
+            if (String.Equals(commandId, "optimize", StringComparison.OrdinalIgnoreCase)) { RunFromTray("Otimizar agora", RunApplyNow); return; }
+            if (String.Equals(commandId, "toggle-motor", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsAutomaticEngineEnabled();
+                RunFromTray(enabled ? "Motor pausado" : "Motor iniciado", enabled ? (Func<RunResult>)UninstallAutomatic : InstallAutomatic);
+                return;
+            }
+            if (commandId.StartsWith("mode:", StringComparison.OrdinalIgnoreCase))
+            {
+                string mode = commandId.Substring("mode:".Length);
+                RunFromTray("Modo " + DisplaySessionMode(mode), delegate { return SetSessionMode(mode, "keep"); });
+                return;
+            }
+            if (String.Equals(commandId, "toggle-zero-ping", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsNetworkUdpGuardEnabled();
+                RunFromTray(enabled ? "Zero Ping desligado" : "Zero Ping ligado", delegate { return SetNetworkUdpGuardEnabled(!enabled); });
+                return;
+            }
+            if (String.Equals(commandId, "toggle-learning", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsSmartLearningEnabled();
+                RunFromTray(enabled ? "Smart Learning desligado" : "Smart Learning ligado", delegate { return SetSmartLearningEnabled(!enabled); });
+                return;
+            }
+            if (String.Equals(commandId, "toggle-startup", StringComparison.OrdinalIgnoreCase))
+            {
+                bool enabled = IsStartupInstalled();
+                RunFromTray(enabled ? "Inicialização desligada" : "Inicialização ligada", enabled ? (Func<RunResult>)UninstallStartup : InstallStartup);
+                return;
+            }
+            if (String.Equals(commandId, "toggle-update-auto", StringComparison.OrdinalIgnoreCase))
+            {
+                SaveAutoUpdateChecks(!LoadAutoUpdateChecks());
+                UpdateTrayTelemetryText(true);
+                dashboardHost.RefreshStatus();
+                return;
+            }
+            if (String.Equals(commandId, "download", StringComparison.OrdinalIgnoreCase)) { OpenLatestDownload(); return; }
+            if (String.Equals(commandId, "exit", StringComparison.OrdinalIgnoreCase)) { ExitFromTray(); }
+        }
+#endif
 
         private string DisplaySessionMode(string mode)
         {
@@ -7914,69 +10871,77 @@ internal static class SmartBackgroundNap
 
         private void CheckProcessStartRadar()
         {
-            if (processStartRadarBusy || (!IsLocalAutoEngineEnabled() && !IsNetworkUdpGuardEnabled())) { return; }
+            if (!IsLocalAutoEngineEnabled() && !IsNetworkUdpGuardEnabled()) { return; }
+            if (Interlocked.CompareExchange(ref processStartRadarGate, 1, 0) != 0) { return; }
 
-            processStartRadarBusy = true;
-            ThreadPool.QueueUserWorkItem(delegate
+            try
             {
-                List<Process> candidates = new List<Process>();
-                try
+                ThreadPool.QueueUserWorkItem(delegate
                 {
-                    HashSet<int> alive = new HashSet<int>();
-                    foreach (Process process in Process.GetProcesses())
+                    List<Process> candidates = new List<Process>();
+                    try
                     {
-                        bool keepForCandidate = false;
-                        try
+                        HashSet<int> alive = new HashSet<int>();
+                        foreach (Process process in Process.GetProcesses())
                         {
-                            alive.Add(process.Id);
-                            if (!processStartRadarSeenPids.Contains(process.Id))
+                            bool keepForCandidate = false;
+                            try
                             {
-                                processStartRadarSeenPids.Add(process.Id);
-                                candidates.Add(process);
-                                keepForCandidate = true;
+                                alive.Add(process.Id);
+                                if (!processStartRadarSeenPids.Contains(process.Id))
+                                {
+                                    processStartRadarSeenPids.Add(process.Id);
+                                    candidates.Add(process);
+                                    keepForCandidate = true;
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (!keepForCandidate) { process.Dispose(); }
                             }
                         }
-                        catch { }
-                        finally
+
+                        if (processStartRadarSeenPids.Count > alive.Count + 512)
                         {
-                            if (!keepForCandidate) { process.Dispose(); }
+                            processStartRadarSeenPids.Clear();
+                            foreach (int id in alive) { processStartRadarSeenPids.Add(id); }
+                        }
+
+                        foreach (Process candidate in candidates)
+                        {
+                            try
+                            {
+                                RequestReactiveApplyIfNeeded(candidate.Id);
+                                if (Volatile.Read(ref reactiveApplyGate) != 0) { break; }
+                            }
+                            catch { }
+                        }
+
+                        if (IsNetworkUdpGuardEnabled() && Volatile.Read(ref reactiveApplyGate) == 0)
+                        {
+                            TryRequestRunningGameReactiveApply();
                         }
                     }
-
-                    if (processStartRadarSeenPids.Count > alive.Count + 512)
+                    catch (Exception ex)
                     {
-                        processStartRadarSeenPids.Clear();
-                        foreach (int id in alive) { processStartRadarSeenPids.Add(id); }
+                        WriteCrash(ex);
                     }
-
-                    foreach (Process candidate in candidates)
+                    finally
                     {
-                        try
+                        foreach (Process candidate in candidates)
                         {
-                            RequestReactiveApplyIfNeeded(candidate.Id);
-                            if (reactiveApplyBusy) { break; }
+                            try { candidate.Dispose(); } catch { }
                         }
-                        catch { }
+                        Interlocked.Exchange(ref processStartRadarGate, 0);
                     }
-
-                    if (IsNetworkUdpGuardEnabled() && !reactiveApplyBusy)
-                    {
-                        TryRequestRunningGameReactiveApply();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    WriteCrash(ex);
-                }
-                finally
-                {
-                    foreach (Process candidate in candidates)
-                    {
-                        try { candidate.Dispose(); } catch { }
-                    }
-                    processStartRadarBusy = false;
-                }
-            });
+                });
+            }
+            catch
+            {
+                Interlocked.Exchange(ref processStartRadarGate, 0);
+                throw;
+            }
         }
         private void TryRequestRunningGameReactiveApply()
         {
@@ -8067,38 +11032,46 @@ internal static class SmartBackgroundNap
         {
             try
             {
-                if (!IsLocalAutoEngineEnabled() || localAutoEngineBusy) { return; }
+                if (!IsLocalAutoEngineEnabled()) { return; }
                 int intervalMinutes = LoadAutomationIntervalMinutes();
                 if ((DateTime.UtcNow - lastLocalAutoEngineRunAt).TotalMinutes < intervalMinutes) { return; }
+                if (Interlocked.CompareExchange(ref localAutoEngineGate, 1, 0) != 0) { return; }
 
-                localAutoEngineBusy = true;
                 lastLocalAutoEngineRunAt = DateTime.UtcNow;
-                ThreadPool.QueueUserWorkItem(delegate
+                try
                 {
-                    try
+                    ThreadPool.QueueUserWorkItem(delegate
                     {
-                        RunResult result = RunApplyNow();
-                        AppendOperationalLog("action=local-auto status=" + (result.ExitCode == 0 ? "OK" : "FAIL") + " exitCode=" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
-                    }
-                    catch (Exception ex)
-                    {
-                        AppendOperationalLog("action=local-auto status=failed error=" + ex.GetType().Name);
-                    }
-                    finally
-                    {
-                        localAutoEngineBusy = false;
                         try
                         {
-                            if (dispatchForm != null && !dispatchForm.IsDisposed)
+                            RunResult result = RunApplyNow();
+                            AppendOperationalLog("action=local-auto status=" + (result.ExitCode == 0 ? "OK" : "FAIL") + " exitCode=" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
+                        }
+                        catch (Exception ex)
+                        {
+                            AppendOperationalLog("action=local-auto status=failed error=" + ex.GetType().Name);
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref localAutoEngineGate, 0);
+                            try
                             {
-                                dispatchForm.BeginInvoke(new System.Windows.Forms.MethodInvoker(delegate { UpdateTrayTelemetryText(true); }));
+                                if (dispatchForm != null && !dispatchForm.IsDisposed)
+                                {
+                                    dispatchForm.BeginInvoke(new System.Windows.Forms.MethodInvoker(delegate { UpdateTrayTelemetryText(true); }));
+                                }
+                            }
+                            catch
+                            {
                             }
                         }
-                        catch
-                        {
-                        }
-                    }
-                });
+                    });
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref localAutoEngineGate, 0);
+                    throw;
+                }
             }
             catch (Exception ex)
             {
@@ -8172,34 +11145,43 @@ internal static class SmartBackgroundNap
 
         private void CheckForegroundWake()
         {
-            if (foregroundRestoreBusy) { return; }
+            if (Volatile.Read(ref foregroundRestoreGate) != 0) { return; }
             int pid = GetForegroundPid();
             if (pid <= 0 || pid == lastForegroundPid) { return; }
 
             lastForegroundPid = pid;
             if ((DateTime.UtcNow - lastForegroundRestoreAt).TotalMilliseconds < 120) { return; }
 
-            foregroundRestoreBusy = true;
+            if (Interlocked.CompareExchange(ref foregroundRestoreGate, 1, 0) != 0) { return; }
             lastForegroundRestoreAt = DateTime.UtcNow;
-            ThreadPool.QueueUserWorkItem(delegate
+            try
             {
-                try
+                ThreadPool.QueueUserWorkItem(delegate
                 {
-                    RunFastForegroundRestore(pid);
-                    RequestReactiveApplyIfNeeded(pid);
-                }
-                finally
-                {
-                    foregroundRestoreBusy = false;
-                }
-            });
+                    try
+                    {
+                        RunFastForegroundRestore(pid);
+                        RequestReactiveApplyIfNeeded(pid);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref foregroundRestoreGate, 0);
+                    }
+                });
+            }
+            catch
+            {
+                Interlocked.Exchange(ref foregroundRestoreGate, 0);
+                throw;
+            }
         }
 
         private void RequestReactiveApplyIfNeeded(int pid)
         {
+            bool gateAcquired = false;
             try
             {
-                if (pid <= 0 || pid == Process.GetCurrentProcess().Id || reactiveApplyBusy || localAutoEngineBusy) { return; }
+                if (pid <= 0 || pid == Process.GetCurrentProcess().Id || Volatile.Read(ref reactiveApplyGate) != 0 || Volatile.Read(ref localAutoEngineGate) != 0) { return; }
                 if (!IsLocalAutoEngineEnabled() && !IsNetworkUdpGuardEnabled()) { return; }
 
                 string reason;
@@ -8215,7 +11197,8 @@ internal static class SmartBackgroundNap
                 if (pid == lastReactiveApplyPid && (now - lastReactiveApplyAt).TotalSeconds < 8.0) { return; }
                 if ((now - lastReactiveApplyAt).TotalSeconds < cooldownSeconds) { return; }
 
-                reactiveApplyBusy = true;
+                if (Interlocked.CompareExchange(ref reactiveApplyGate, 1, 0) != 0) { return; }
+                gateAcquired = true;
                 lastReactiveApplyAt = now;
                 lastReactiveApplyPid = pid;
                 lastReactiveApplyReason = reason;
@@ -8246,14 +11229,14 @@ internal static class SmartBackgroundNap
                     }
                     finally
                     {
-                        reactiveApplyBusy = false;
+                        Interlocked.Exchange(ref reactiveApplyGate, 0);
                         RefreshDashboardFromContext();
                     }
                 });
             }
             catch
             {
-                reactiveApplyBusy = false;
+                if (gateAcquired) { Interlocked.Exchange(ref reactiveApplyGate, 0); }
             }
         }
 
@@ -8466,49 +11449,51 @@ internal static class SmartBackgroundNap
 
         try
         {
-            Process process = Process.GetProcessById(pid);
-            if (process.SessionId != Process.GetCurrentProcess().SessionId)
+            using (Process process = Process.GetProcessById(pid))
             {
-                return new RunResult(0, "Other session.");
-            }
-            if (IsProtectedForegroundProcess(process.ProcessName))
-            {
-                return new RunResult(0, "Protected foreground.");
-            }
-
-            string priority = "Keep";
-            try
-            {
-                ProcessPriorityClass current = process.PriorityClass;
-                if (current == ProcessPriorityClass.Idle || current == ProcessPriorityClass.BelowNormal)
+                if (process.SessionId != Process.GetCurrentProcess().SessionId)
                 {
-                    process.PriorityClass = ProcessPriorityClass.Normal;
-                    priority = "OK";
+                    return new RunResult(0, "Other session.");
                 }
-            }
-            catch (Exception ex)
-            {
-                priority = "Error:" + ex.GetType().Name;
-            }
+                if (IsProtectedForegroundProcess(process.ProcessName))
+                {
+                    return new RunResult(0, "Protected foreground.");
+                }
 
-            string memory = TrySetMemoryPriority(pid, 5) ? "OK" : "Skip";
-            string io = TrySetIoPriority(pid, 2) ? "OK" : "Skip";
-            string power = TryClearPowerThrottling(pid) ? "OK" : "Skip";
-            int groupWake = TryRestoreForegroundProcessGroup(process);
-            Directory.CreateDirectory(outputsPath);
-            string line = String.Format(
-                CultureInfo.InvariantCulture,
-                "{0} action=foreground-restore mode=fast pid={1} process={2} priority={3} memory={4} io={5} power={6} groupWake={7}",
-                DateTime.Now.ToString("s", CultureInfo.InvariantCulture),
-                pid,
-                process.ProcessName,
-                priority,
-                memory,
-                io,
-                power,
-                groupWake);
-            File.AppendAllText(logPath, line + Environment.NewLine, Encoding.UTF8);
-            return new RunResult(0, line);
+                string priority = "Keep";
+                try
+                {
+                    ProcessPriorityClass current = process.PriorityClass;
+                    if (current == ProcessPriorityClass.Idle || current == ProcessPriorityClass.BelowNormal)
+                    {
+                        process.PriorityClass = ProcessPriorityClass.Normal;
+                        priority = "OK";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    priority = "Error:" + ex.GetType().Name;
+                }
+
+                if (process.HasExited) { return new RunResult(0, "Foreground process exited."); }
+                string memory = TrySetMemoryPriority(pid, 5) ? "OK" : "Skip";
+                string io = TrySetIoPriority(pid, 2) ? "OK" : "Skip";
+                string power = TryClearPowerThrottling(pid) ? "OK" : "Skip";
+                int groupWake = TryRestoreForegroundProcessGroup(process);
+                string line = String.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} action=foreground-restore mode=fast pid={1} process={2} priority={3} memory={4} io={5} power={6} groupWake={7}",
+                    DateTime.Now.ToString("s", CultureInfo.InvariantCulture),
+                    pid,
+                    process.ProcessName,
+                    priority,
+                    memory,
+                    io,
+                    power,
+                    groupWake);
+                AppendOperationalLogRaw(line);
+                return new RunResult(0, line);
+            }
         }
         catch (Exception ex)
         {
@@ -8527,6 +11512,10 @@ internal static class SmartBackgroundNap
         try { currentSession = Process.GetCurrentProcess().SessionId; }
         catch { currentSession = -1; }
 
+        Dictionary<int, int> parentByPid = GetProcessParentIdMapForWake();
+        if (parentByPid.Count == 0) { return 0; }
+        string foregroundPath = TryGetProcessPath(foregroundProcess);
+        int rootPid = FindForegroundProcessTreeRoot(foregroundProcess, parentByPid, foregroundPath);
         int restored = 0;
         Process[] peers;
         try { peers = Process.GetProcessesByName(name); }
@@ -8540,6 +11529,10 @@ internal static class SmartBackgroundNap
                 if (peer.Id == foregroundProcess.Id || peer.Id == Process.GetCurrentProcess().Id) { continue; }
                 if (currentSession >= 0 && peer.SessionId != currentSession) { continue; }
                 if (IsProtectedForegroundProcess(peer.ProcessName)) { continue; }
+                if (!IsProcessInWakeTree(peer.Id, rootPid, parentByPid)) { continue; }
+                string peerPath = TryGetProcessPath(peer);
+                if (!String.IsNullOrWhiteSpace(foregroundPath) && !String.IsNullOrWhiteSpace(peerPath) &&
+                    !String.Equals(foregroundPath, peerPath, StringComparison.OrdinalIgnoreCase)) { continue; }
 
                 bool touched = false;
                 try
@@ -8568,6 +11561,79 @@ internal static class SmartBackgroundNap
         }
 
         return restored;
+    }
+
+    private static Dictionary<int, int> GetProcessParentIdMapForWake()
+    {
+        Dictionary<int, int> output = new Dictionary<int, int>();
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId FROM Win32_Process"))
+            using (ManagementObjectCollection rows = searcher.Get())
+            {
+                foreach (ManagementObject row in rows)
+                {
+                    using (row)
+                    {
+                        int processId = Convert.ToInt32(row["ProcessId"], CultureInfo.InvariantCulture);
+                        int parentId = Convert.ToInt32(row["ParentProcessId"], CultureInfo.InvariantCulture);
+                        if (processId > 0) { output[processId] = parentId; }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            output.Clear();
+        }
+        return output;
+    }
+
+    private static int FindForegroundProcessTreeRoot(Process foregroundProcess, Dictionary<int, int> parentByPid, string foregroundPath)
+    {
+        int rootPid = foregroundProcess == null ? 0 : foregroundProcess.Id;
+        string processName = foregroundProcess == null ? "" : foregroundProcess.ProcessName;
+        int sessionId;
+        try { sessionId = foregroundProcess == null ? -1 : foregroundProcess.SessionId; }
+        catch { sessionId = -1; }
+        HashSet<int> visited = new HashSet<int>();
+        for (int depth = 0; depth < 8 && rootPid > 0 && visited.Add(rootPid); depth++)
+        {
+            int parentPid;
+            if (!parentByPid.TryGetValue(rootPid, out parentPid) || parentPid <= 0) { break; }
+            try
+            {
+                using (Process parent = Process.GetProcessById(parentPid))
+                {
+                    if (sessionId >= 0 && parent.SessionId != sessionId) { break; }
+                    if (!String.Equals(parent.ProcessName, processName, StringComparison.OrdinalIgnoreCase)) { break; }
+                    string parentPath = TryGetProcessPath(parent);
+                    if (!String.IsNullOrWhiteSpace(foregroundPath) && !String.IsNullOrWhiteSpace(parentPath) &&
+                        !String.Equals(foregroundPath, parentPath, StringComparison.OrdinalIgnoreCase)) { break; }
+                    rootPid = parentPid;
+                }
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return rootPid;
+    }
+
+    private static bool IsProcessInWakeTree(int processId, int rootPid, Dictionary<int, int> parentByPid)
+    {
+        if (processId <= 0 || rootPid <= 0 || parentByPid == null) { return false; }
+        int current = processId;
+        HashSet<int> visited = new HashSet<int>();
+        for (int depth = 0; depth < 10 && current > 0 && visited.Add(current); depth++)
+        {
+            if (current == rootPid) { return true; }
+            int parent;
+            if (!parentByPid.TryGetValue(current, out parent)) { return false; }
+            current = parent;
+        }
+        return false;
     }
 
     private static bool ShouldWakeProcessGroup(string processName)
@@ -8887,6 +11953,38 @@ internal static class SmartBackgroundNap
     private static readonly Dictionary<string, string> GameCoverDataUrlCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private static readonly object GameCoverDataUrlLock = new object();
 
+    private static Dictionary<string, byte[]> LoadModernFrontendResources()
+    {
+        Dictionary<string, byte[]> resources = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        Assembly assembly = Assembly.GetExecutingAssembly();
+
+        foreach (string resourceName in assembly.GetManifestResourceNames())
+        {
+            if (!resourceName.StartsWith(FrontendResourcePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string relativePath = resourceName.Substring(FrontendResourcePrefix.Length).Replace('\\', '/').TrimStart('/');
+            if (String.IsNullOrWhiteSpace(relativePath) || relativePath.Contains("..", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            using (Stream stream = assembly.GetManifestResourceStream(resourceName))
+            {
+                if (stream == null) { continue; }
+                using (MemoryStream memory = new MemoryStream())
+                {
+                    stream.CopyTo(memory);
+                    resources[relativePath] = memory.ToArray();
+                }
+            }
+        }
+
+        return resources;
+    }
+
     private static string GetGameCoverDataUrl(string gameId)
     {
         string id = (gameId ?? "").Trim().ToLowerInvariant();
@@ -8936,6 +12034,8 @@ internal static class SmartBackgroundNap
         private System.Windows.Threading.Dispatcher dispatcher;
         private System.Windows.Window window;
         private IDashboardWindow dashboardWindow;
+        private SmartNapTrayFlyout trayFlyout;
+        private DateTime lastTrayFlyoutClosedAtUtc = DateTime.MinValue;
         private Exception startupException;
         private volatile bool allowClose;
 
@@ -8958,6 +12058,7 @@ internal static class SmartBackgroundNap
 
             dispatcher.BeginInvoke(new Action(delegate
             {
+                CloseTrayFlyoutCore();
                 EnsureWindow();
                 dashboardWindow.RefreshStatus();
                 if (!window.IsVisible)
@@ -8989,6 +12090,33 @@ internal static class SmartBackgroundNap
             }));
         }
 
+        public void ShowTrayFlyout(TrayFlyoutModel model, Action<string> commandCallback)
+        {
+            if (!WaitUntilReady()) { return; }
+            dispatcher.BeginInvoke(new Action(delegate
+            {
+                bool wasOpen = trayFlyout != null && trayFlyout.IsVisible;
+                CloseTrayFlyoutCore();
+                if (wasOpen) { return; }
+                if ((DateTime.UtcNow - lastTrayFlyoutClosedAtUtc).TotalMilliseconds < 180.0) { return; }
+
+                SmartNapTrayFlyout flyout = new SmartNapTrayFlyout(model, commandCallback);
+                trayFlyout = flyout;
+                flyout.Closed += delegate
+                {
+                    lastTrayFlyoutClosedAtUtc = DateTime.UtcNow;
+                    if (Object.ReferenceEquals(trayFlyout, flyout)) { trayFlyout = null; }
+                };
+                flyout.ShowNearCursor();
+            }));
+        }
+
+        public void CloseTrayFlyout()
+        {
+            if (!ready.IsSet || dispatcher == null) { return; }
+            dispatcher.BeginInvoke(new Action(CloseTrayFlyoutCore));
+        }
+
         public void Shutdown()
         {
             allowClose = true;
@@ -8998,6 +12126,7 @@ internal static class SmartBackgroundNap
                 {
                     try
                     {
+                        CloseTrayFlyoutCore();
                         if (window != null)
                         {
                             window.Close();
@@ -9030,6 +12159,14 @@ internal static class SmartBackgroundNap
                 throw new InvalidOperationException("WPF dashboard could not start.", startupException);
             }
             return dispatcher != null;
+        }
+
+        private void CloseTrayFlyoutCore()
+        {
+            SmartNapTrayFlyout current = trayFlyout;
+            trayFlyout = null;
+            if (current == null) { return; }
+            try { current.Close(); } catch { }
         }
 
         private void Run()
@@ -9149,6 +12286,10 @@ internal static class SmartBackgroundNap
         private readonly System.Windows.Threading.DispatcherTimer refreshTimer;
         private readonly System.Windows.Threading.DispatcherTimer liveTimer;
         private readonly System.Windows.Threading.DispatcherTimer actionTimer;
+        private DateTime lastDashboardStateSentUtc = DateTime.MinValue;
+        private bool lowImpactRuntimeActive;
+        private string lowImpactRuntimeReason = "";
+        private int lowImpactRuntimeCadenceSeconds = 1;
         private RunControl activeRunControl;
         private bool webReady;
         private bool busy;
@@ -9181,8 +12322,7 @@ internal static class SmartBackgroundNap
         private const int HtBottomLeft = 16;
         private const int HtBottomRight = 17;
         private const double ResizeBorderSize = 18.0;
-        private const double DragBandHeight = 54.0;
-        private const double WindowButtonReserveWidth = 128.0;
+        private const double DragRestoreTitleOffset = 24.0;
         private const double ResponsiveMinWindowWidth = 560.0;
         private const double ResponsiveMinWindowHeight = 460.0;
         [DllImport("user32.dll", EntryPoint = "ReleaseCapture")]
@@ -9204,15 +12344,15 @@ internal static class SmartBackgroundNap
             ResizeMode = System.Windows.ResizeMode.CanResize;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
-            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(5, 9, 15));
+            Background = System.Windows.Media.Brushes.Transparent;
             Icon = LoadWebViewWindowIcon(iconPath);
             ApplyResponsiveWindowBounds();
             SourceInitialized += delegate { InstallNativeWindowChrome(); };
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
 
             webView = new WebView2();
             System.Windows.Controls.Grid host = new System.Windows.Controls.Grid();
             host.Children.Add(webView);
-            host.Children.Add(CreateDragOverlay());
             Content = host;
 
             Loaded += async delegate
@@ -9240,6 +12380,7 @@ internal static class SmartBackgroundNap
                     StopDashboardActivity();
                 }
             };
+            Closed += delegate { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemUserPreferenceChanged; };
 
             refreshTimer = new System.Windows.Threading.DispatcherTimer();
             refreshTimer.Interval = TimeSpan.FromSeconds(60);
@@ -9281,7 +12422,7 @@ internal static class SmartBackgroundNap
             try
             {
                 System.Windows.Interop.WindowInteropHelper helper = new System.Windows.Interop.WindowInteropHelper(this);
-                ApplyDarkWindowFrame(helper.Handle);
+                ApplyThemeWindowFrame(helper.Handle, uiThemeMode);
                 if (WindowStyle == System.Windows.WindowStyle.None)
                 {
                     System.Windows.Interop.HwndSource source = System.Windows.PresentationSource.FromVisual(this) as System.Windows.Interop.HwndSource;
@@ -9295,6 +12436,15 @@ internal static class SmartBackgroundNap
             catch
             {
             }
+        }
+
+        private void OnSystemUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                ApplyThemeWindowFrame(new System.Windows.Interop.WindowInteropHelper(this).Handle, uiThemeMode);
+                SendState();
+            }));
         }
 
         private void ApplyInitialMaximizedWindow()
@@ -9339,13 +12489,6 @@ internal static class SmartBackgroundNap
                 if (top) { handled = true; return new IntPtr(HtTop); }
                 if (bottom) { handled = true; return new IntPtr(HtBottom); }
             }
-
-            if (point.Y >= 0 && point.Y < DragBandHeight && point.X >= 0 && point.X < width - WindowButtonReserveWidth)
-            {
-                handled = true;
-                return new IntPtr(HtCaption);
-            }
-
             handled = true;
             return new IntPtr(HtClient);
         }
@@ -9410,23 +12553,67 @@ internal static class SmartBackgroundNap
             }
         }
 
-        private System.Windows.FrameworkElement CreateDragOverlay()
+        private static double ClampDragValue(double value, double min, double max)
         {
-            System.Windows.Controls.Border overlay = new System.Windows.Controls.Border();
-            overlay.Background = System.Windows.Media.Brushes.Transparent;
-            overlay.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
-            overlay.VerticalAlignment = System.Windows.VerticalAlignment.Top;
-            overlay.Margin = new System.Windows.Thickness(78.0, 0.0, WindowButtonReserveWidth, 0.0);
-            overlay.Height = DragBandHeight;
-            overlay.Cursor = System.Windows.Input.Cursors.SizeAll;
-            overlay.MouseLeftButtonDown += delegate(object sender, System.Windows.Input.MouseButtonEventArgs e)
-            {
-                e.Handled = true;
-                BeginNativeDrag();
-            };
-            return overlay;
+            if (Double.IsNaN(value) || Double.IsInfinity(value)) { return min; }
+            if (max < min) { return min; }
+            if (value < min) { return min; }
+            if (value > max) { return max; }
+            return value;
         }
-        private void BeginWebDrag(IDictionary<string, object> message)
+        private System.Windows.Point ScreenPixelsToDips(double screenX, double screenY)
+        {
+            if (screenX <= 0.0 && screenY <= 0.0)
+            {
+                System.Drawing.Point cursor = System.Windows.Forms.Control.MousePosition;
+                screenX = cursor.X;
+                screenY = cursor.Y;
+            }
+
+            try
+            {
+                System.Windows.PresentationSource source = System.Windows.PresentationSource.FromVisual(this);
+                if (source != null && source.CompositionTarget != null)
+                {
+                    return source.CompositionTarget.TransformFromDevice.Transform(new System.Windows.Point(screenX, screenY));
+                }
+            }
+            catch
+            {
+            }
+
+            return new System.Windows.Point(screenX, screenY);
+        }
+
+        private void RestoreManualMaximizedForDrag(double screenX, double screenY)
+        {
+            if (!manualMaximized && WindowState != System.Windows.WindowState.Maximized)
+            {
+                return;
+            }
+
+            System.Windows.Point screenPoint = ScreenPixelsToDips(screenX, screenY);
+            screenX = screenPoint.X;
+            screenY = screenPoint.Y;
+
+            System.Windows.Rect workArea = GetCurrentWindowWorkArea();
+            double currentLeft = Double.IsNaN(Left) ? workArea.Left : Left;
+            double currentWidth = ActualWidth > 0.0 ? ActualWidth : Width;
+            if (currentWidth <= 0.0) { currentWidth = workArea.Width; }
+            double cursorRatio = ClampDragValue((screenX - currentLeft) / currentWidth, 0.12, 0.88);
+            double restoreWidth = restoreWindowRect.Width > 0.0 ? restoreWindowRect.Width : Math.Min(1440.0, workArea.Width - 48.0);
+            double restoreHeight = restoreWindowRect.Height > 0.0 ? restoreWindowRect.Height : Math.Min(820.0, workArea.Height - 48.0);
+            restoreWidth = ClampDragValue(restoreWidth, MinWidth, Math.Max(MinWidth, workArea.Width - 20.0));
+            restoreHeight = ClampDragValue(restoreHeight, MinHeight, Math.Max(MinHeight, workArea.Height - 20.0));
+            manualMaximized = false;
+            WindowState = System.Windows.WindowState.Normal;
+            Width = restoreWidth;
+            Height = restoreHeight;
+            Left = ClampDragValue(screenX - (restoreWidth * cursorRatio), workArea.Left + 8.0, workArea.Right - restoreWidth - 8.0);
+            Top = ClampDragValue(screenY - DragRestoreTitleOffset, workArea.Top + 4.0, workArea.Bottom - 48.0);
+        }
+
+        private void BeginWindowDrag(double pointerX, double pointerY, double screenX, double screenY)
         {
             try
             {
@@ -9434,16 +12621,13 @@ internal static class SmartBackgroundNap
                 {
                     WindowState = System.Windows.WindowState.Normal;
                 }
-                if (manualMaximized)
-                {
-                    ToggleManualMaximize();
-                }
 
+                RestoreManualMaximizedForDrag(screenX, screenY);
                 webDragActive = true;
-                webDragStartX = GetDouble(message, "x");
-                webDragStartY = GetDouble(message, "y");
-                webDragStartLeft = Left;
-                webDragStartTop = Top;
+                webDragStartX = pointerX;
+                webDragStartY = pointerY;
+                webDragStartLeft = Double.IsNaN(Left) ? 0.0 : Left;
+                webDragStartTop = Double.IsNaN(Top) ? 0.0 : Top;
             }
             catch
             {
@@ -9451,7 +12635,7 @@ internal static class SmartBackgroundNap
             }
         }
 
-        private void MoveWebDrag(IDictionary<string, object> message)
+        private void MoveWindowDrag(double pointerX, double pointerY)
         {
             if (!webDragActive)
             {
@@ -9460,10 +12644,8 @@ internal static class SmartBackgroundNap
 
             try
             {
-                double x = GetDouble(message, "x");
-                double y = GetDouble(message, "y");
-                double nextLeft = webDragStartLeft + (x - webDragStartX);
-                double nextTop = webDragStartTop + (y - webDragStartY);
+                double nextLeft = webDragStartLeft + (pointerX - webDragStartX);
+                double nextTop = webDragStartTop + (pointerY - webDragStartY);
                 System.Windows.Rect workArea = GetVirtualDragBounds();
                 double minLeft = workArea.Left - Math.Max(0.0, Width - 96.0);
                 double maxLeft = workArea.Right - 96.0;
@@ -9477,22 +12659,50 @@ internal static class SmartBackgroundNap
                 webDragActive = false;
             }
         }
+
+        private void BeginWebDrag(IDictionary<string, object> message)
+        {
+            double clientX = GetDouble(message, "clientX");
+            double clientY = GetDouble(message, "clientY");
+            if (clientX <= 0.0 && clientY <= 0.0)
+            {
+                clientX = GetDouble(message, "x");
+                clientY = GetDouble(message, "y");
+            }
+
+            BeginWindowDrag(clientX, clientY, GetDouble(message, "x"), GetDouble(message, "y"));
+        }
+
+        private void MoveWebDrag(IDictionary<string, object> message)
+        {
+            double clientX = GetDouble(message, "clientX");
+            double clientY = GetDouble(message, "clientY");
+            if (clientX <= 0.0 && clientY <= 0.0)
+            {
+                clientX = GetDouble(message, "x");
+                clientY = GetDouble(message, "y");
+            }
+
+            MoveWindowDrag(clientX, clientY);
+        }
         private void BeginNativeDrag()
+        {
+            System.Drawing.Point cursor = System.Windows.Forms.Control.MousePosition;
+            BeginNativeDrag(cursor.X, cursor.Y);
+        }
+
+        private void BeginNativeDrag(double screenX, double screenY)
         {
             try
             {
-                if (manualMaximized)
-                {
-                    ToggleManualMaximize();
-                }
-
+                RestoreManualMaximizedForDrag(screenX, screenY);
                 System.Windows.Interop.WindowInteropHelper helper = new System.Windows.Interop.WindowInteropHelper(this);
                 ReleaseCaptureForDrag();
+                try { DragMove(); return; } catch { }
                 SendMessageForDrag(helper.Handle, 0xA1, new IntPtr(HtCaption), IntPtr.Zero);
             }
             catch
             {
-                try { DragMove(); } catch { }
             }
         }
         private void ToggleManualMaximize()
@@ -9541,6 +12751,7 @@ internal static class SmartBackgroundNap
                     "--disable-features=msWebOOUI,msPdfOOUI --disable-background-networking");
                 CoreWebView2Environment environment = await CoreWebView2Environment.CreateAsync(null, dataFolder, options);
                 await webView.EnsureCoreWebView2Async(environment);
+                webView.DefaultBackgroundColor = System.Drawing.Color.Transparent;
                 webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
                 webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 webView.CoreWebView2.Settings.AreBrowserAcceleratorKeysEnabled = false;
@@ -9550,7 +12761,17 @@ internal static class SmartBackgroundNap
                     webReady = true;
                     SendState();
                 };
-                webView.NavigateToString(BuildHtml());
+                if (!modernFrontendResources.Value.ContainsKey("index.html"))
+                {
+                    webView.NavigateToString(BuildMissingModernFrontendHtml());
+                    return;
+                }
+
+                webView.CoreWebView2.AddWebResourceRequestedFilter(
+                    FrontendBaseUrl + "*",
+                    CoreWebView2WebResourceContext.All);
+                webView.CoreWebView2.WebResourceRequested += OnFrontendWebResourceRequested;
+                webView.CoreWebView2.Navigate(FrontendBaseUrl + "index.html");
             }
             catch (Exception ex)
             {
@@ -9617,6 +12838,20 @@ internal static class SmartBackgroundNap
                     SendState();
                     return;
                 }
+                if (String.Equals(action, "setThemeMode", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveUiThemeMode(GetString(message, "themeMode"));
+                    ApplyThemeWindowFrame(new System.Windows.Interop.WindowInteropHelper(this).Handle, uiThemeMode);
+                    SendState();
+                    return;
+                }
+                if (String.Equals(action, "setWindowMaterial", StringComparison.OrdinalIgnoreCase))
+                {
+                    SaveUiWindowMaterialMode(GetString(message, "materialMode"));
+                    ApplyThemeWindowFrame(new System.Windows.Interop.WindowInteropHelper(this).Handle, uiThemeMode);
+                    SendState();
+                    return;
+                }
                 if (String.Equals(action, "dragStart", StringComparison.OrdinalIgnoreCase))
                 {
                     BeginWebDrag(message);
@@ -9631,9 +12866,10 @@ internal static class SmartBackgroundNap
                 {
                     webDragActive = false;
                     return;
-                }                if (String.Equals(action, "drag", StringComparison.OrdinalIgnoreCase))
+                }
+                if (String.Equals(action, "drag", StringComparison.OrdinalIgnoreCase))
                 {
-                    BeginNativeDrag();
+                    BeginNativeDrag(GetDouble(message, "x"), GetDouble(message, "y"));
                     return;
                 }
                 if (String.Equals(action, "minimize", StringComparison.OrdinalIgnoreCase))
@@ -9986,7 +13222,7 @@ internal static class SmartBackgroundNap
             try
             {
                 string safeLabel = label.Replace(' ', '_');
-                File.AppendAllText(logPath, DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " action=policy process=" + safeLabel + " policy=" + policy + Environment.NewLine, Encoding.UTF8);
+                AppendOperationalLog("action=policy process=" + safeLabel + " policy=" + policy);
             }
             catch
             {
@@ -10585,7 +13821,7 @@ internal static class SmartBackgroundNap
                 try
                 {
                     if (!File.Exists(path)) { continue; }
-                    IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+                    IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(path, Encoding.UTF8));
                     if (root == null) { continue; }
                     foreach (KeyValuePair<string, object> pair in root)
                     {
@@ -10619,7 +13855,6 @@ internal static class SmartBackgroundNap
             string path = GetManualGameInstallPathFile();
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             AtomicWriteJsonMap(path, root);
-            try { File.Copy(path, path + ".lastgood", true); } catch { }
         }
 
         private RunResult ApplyGamePresetFromMessage(IDictionary<string, object> message)
@@ -10638,10 +13873,12 @@ internal static class SmartBackgroundNap
             if (selectedSafeOptions.Count == 0) { selectedSafeOptions = new List<string>(definition.SafeOptions ?? new string[0]); }
             bool experimental = selectedExperimentalOptions.Count > 0 || GetBool(message, "experimental");
             int backupFiles = EnsureGamePresetFileBackups(definition);
+            GamePresetApplyResult recipeResult = ApplyGamePresetRecipe(definition, selectedSafeOptions, selectedExperimentalOptions);
 
             SaveGamePresetState(definition, experimental, selectedSafeOptions, selectedExperimentalOptions, backupFiles);
-            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
-            return new RunResult(0, "Preset de jogo salvo: " + definition.Name + ". O modo atual do motor foi mantido.");
+            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " changes=" + recipeResult.ChangedValues.ToString(CultureInfo.InvariantCulture) + " skipped=" + recipeResult.SkippedValues.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
+            if (!recipeResult.Success) { return new RunResult(3, recipeResult.Summary); }
+            return new RunResult(0, recipeResult.Summary);
         }
 
         private void SaveGamePolicy(string processName, string policy)
@@ -10654,6 +13891,134 @@ internal static class SmartBackgroundNap
             SetAppPolicyFromMessage(message);
         }
 
+        private sealed class GamePresetApplyResult
+        {
+            public bool Success;
+            public int ChangedValues;
+            public int SkippedValues;
+            public string Summary;
+        }
+
+        private static GamePresetApplyResult ApplyGamePresetRecipe(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            string id = (definition == null ? "" : definition.Id ?? "").Trim().ToLowerInvariant();
+            if (id == "eafc26") { return ApplyEaFcPreset(definition, safeOptions, experimentalOptions); }
+            return new GamePresetApplyResult { Success = true, ChangedValues = 0, SkippedValues = 0, Summary = "Preset de jogo salvo: " + (definition == null ? "jogo" : definition.Name) + ". O modo atual do motor foi mantido." };
+        }
+
+        private static GamePresetApplyResult ApplyEaFcPreset(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            List<string> files = FindEaFcSetupIniCandidates();
+            string setupPath = files.Count > 0 ? files[0] : "";
+            if (String.IsNullOrWhiteSpace(setupPath))
+            {
+                return new GamePresetApplyResult { Success = false, ChangedValues = 0, SkippedValues = 0, Summary = "Não encontrei o fcsetup.ini do EA SPORTS FC. Abra o jogo uma vez, confirme que as configurações foram criadas e tente aplicar novamente." };
+            }
+
+            List<string> selected = new List<string>();
+            if (safeOptions != null) { selected.AddRange(safeOptions); }
+            if (experimentalOptions != null) { selected.AddRange(experimentalOptions); }
+            string text = File.ReadAllText(setupPath, Encoding.UTF8);
+            string newline = text.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            List<string> lines = new List<string>(Regex.Split(text, "\r?\n"));
+            while (lines.Count > 0 && lines[lines.Count - 1].Length == 0) { lines.RemoveAt(lines.Count - 1); }
+            Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Match match = Regex.Match(lines[i] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                if (match.Success && !index.ContainsKey(match.Groups[1].Value)) { index[match.Groups[1].Value] = i; }
+            }
+
+            int changed = 0;
+            int skipped = 0;
+            Func<string, bool> selectedHas = delegate(string fragment)
+            {
+                if (selected.Count == 0) { return true; }
+                foreach (string item in selected)
+                {
+                    if ((item ?? "").IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+                }
+                return false;
+            };
+
+            Action<string, string> setValue = delegate(string key, string value)
+            {
+                if (String.IsNullOrWhiteSpace(key)) { return; }
+                int lineIndex;
+                if (!index.TryGetValue(key, out lineIndex)) { skipped++; return; }
+                Match current = Regex.Match(lines[lineIndex] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                string oldValue = current.Success ? current.Groups[2].Value.Trim() : "";
+                if (String.Equals(oldValue, value, StringComparison.OrdinalIgnoreCase)) { return; }
+                lines[lineIndex] = key + " = " + value;
+                changed++;
+            };
+
+            int refresh = 0;
+            int refreshLine;
+            if (index.TryGetValue("REFRESH_RATE", out refreshLine))
+            {
+                Match currentRefresh = Regex.Match(lines[refreshLine] ?? "", @"=\s*(-?\d+)");
+                if (currentRefresh.Success) { Int32.TryParse(currentRefresh.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out refresh); }
+            }
+            string refreshCap = refresh >= 60 && refresh <= 360 ? refresh.ToString(CultureInfo.InvariantCulture) : "";
+
+            if (selectedHas("Stutter guard"))
+            {
+                if (!String.IsNullOrWhiteSpace(refreshCap))
+                {
+                    setValue("MAX_FRAME_RATE", refreshCap);
+                    setValue("TARGET_FRAME_RATE", refreshCap);
+                }
+                else
+                {
+                    skipped += 2;
+                }
+                setValue("DYNAMIC_RESOLUTION", "0");
+                setValue("NIS_AT_FULL_FPS", "1");
+            }
+
+            if (selectedHas("CPU/GPU balance"))
+            {
+                setValue("STRAND_BASED_HAIR", "0");
+                setValue("CROWD_QUALITY", "0");
+                setValue("CLOTH_QUALITY", "0");
+                setValue("MOTION_BLUR", "0");
+                setValue("DYNAMIC_AO_QUALITY", "0");
+                setValue("GRASS_QUALITY", "0");
+            }
+
+            if (selectedHas("Fullscreen") || selectedHas("Hz corretos"))
+            {
+                setValue("FULLSCREEN", "1");
+                setValue("WINDOWED_BORDERLESS", "0");
+                if (!String.IsNullOrWhiteSpace(refreshCap)) { setValue("REFRESH_RATE", refreshCap); }
+            }
+
+            if (changed > 0)
+            {
+                AtomicWriteAllText(setupPath, String.Join(newline, lines.ToArray()) + newline, Encoding.UTF8);
+            }
+
+            string status = changed > 0
+                ? "Preset do EA SPORTS FC aplicado: " + changed.ToString(CultureInfo.InvariantCulture) + " valor(es) atualizados no fcsetup.ini. Reinicie o jogo para garantir que o FC carregue as novas configurações."
+                : "Preset do EA SPORTS FC validado: o fcsetup.ini já estava alinhado com os ajustes selecionados. Reinicie o jogo se ele estava aberto durante a aplicação.";
+            if (skipped > 0) { status += " " + skipped.ToString(CultureInfo.InvariantCulture) + " item(ns) foram ignorados porque a chave não existe neste arquivo."; }
+            return new GamePresetApplyResult { Success = true, ChangedValues = changed, SkippedValues = skipped, Summary = status };
+        }
+
+        private static List<string> FindEaFcSetupIniCandidates()
+        {
+            List<string> files = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
+            {
+                AddExistingFile(files, Path.Combine(local, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fifasetup.ini"));
+            }
+            return files;
+        }
         private static void SaveGamePresetState(GamePresetDefinition definition, bool experimental, List<string> safeOptions, List<string> experimentalOptions, int backupFiles)
         {
             Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -10714,13 +14079,19 @@ internal static class SmartBackgroundNap
             }
             else if (id == "eafc26")
             {
-                foreach (string folder in new[] { "FC 26", "EA SPORTS FC 26", "FC 25", "EA SPORTS FC 25", "FC 24", "EA SPORTS FC 24" })
+                foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
                 {
-                    string root = Path.Combine(docs, folder);
-                    AddExistingFile(files, Path.Combine(root, "fcsetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "fifasetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "settings.ini"));
-                    AddExistingFile(files, Path.Combine(root, "buttonDataSetup.ini"));
+                    string localRoot = Path.Combine(local, folder);
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup", "fcsetup_default.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "buttonDataSetupV1.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "settings", "overrideAutodetect.lua"));
+
+                    string docsRoot = Path.Combine(docs, folder);
+                    AddExistingFile(files, Path.Combine(docsRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "fifasetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "settings.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "buttonDataSetup.ini"));
                 }
             }
             else if (id == "cs2")
@@ -11010,6 +14381,7 @@ internal static class SmartBackgroundNap
 
         private void StartDashboardActivity()
         {
+            SetCurrentProcessBackgroundMode(false, "dashboard-visible");
             if (refreshTimer != null && !refreshTimer.IsEnabled) { refreshTimer.Start(); }
             if (liveTimer != null && !liveTimer.IsEnabled) { liveTimer.Start(); }
         }
@@ -11018,6 +14390,31 @@ internal static class SmartBackgroundNap
         {
             if (refreshTimer != null) { refreshTimer.Stop(); }
             if (liveTimer != null) { liveTimer.Stop(); }
+            SetCurrentProcessBackgroundMode(true, "dashboard-hidden");
+        }
+
+        private bool ShouldDeferLowImpactState()
+        {
+            bool hiddenOrMinimized = !IsVisible || WindowState == System.Windows.WindowState.Minimized;
+            bool interactive = IsVisible && WindowState != System.Windows.WindowState.Minimized && IsActive;
+            if (busy || interactive)
+            {
+                lowImpactRuntimeActive = false;
+                lowImpactRuntimeReason = interactive ? "dashboard-active" : "operation-active";
+                lowImpactRuntimeCadenceSeconds = 1;
+                SetCurrentProcessBackgroundMode(false, lowImpactRuntimeReason);
+                return false;
+            }
+
+            SessionAgentSnapshot agent = LoadSessionAgentSnapshot();
+            bool gameOrFullscreen = agent != null && agent.Available && (agent.ForegroundIsGame || agent.ForegroundFullscreen || IsMemoryStabilityGamingContext(agent));
+            bool active = hiddenOrMinimized || gameOrFullscreen;
+            lowImpactRuntimeActive = active;
+            lowImpactRuntimeReason = !active ? "normal" : (hiddenOrMinimized ? "dashboard-hidden" : "game-foreground");
+            lowImpactRuntimeCadenceSeconds = !active ? 1 : (hiddenOrMinimized ? 8 : 4);
+            SetCurrentProcessBackgroundMode(active, lowImpactRuntimeReason);
+            if (!active) { return false; }
+            return (DateTime.UtcNow - lastDashboardStateSentUtc).TotalSeconds < lowImpactRuntimeCadenceSeconds;
         }
 
         private void SendState()
@@ -11026,10 +14423,19 @@ internal static class SmartBackgroundNap
             {
                 return;
             }
+            if (ShouldDeferLowImpactState())
+            {
+                return;
+            }
 
             try
             {
                 WebDashboardState state = BuildState();
+                state.LowImpactRuntimeAvailable = true;
+                state.LowImpactRuntimeActive = lowImpactRuntimeActive;
+                state.LowImpactRuntimeReason = lowImpactRuntimeReason ?? "";
+                state.LowImpactRuntimeCadenceSeconds = lowImpactRuntimeCadenceSeconds;
+                lastDashboardStateSentUtc = DateTime.UtcNow;
                 string json = JsonSerializer.Serialize(state);
                 webView.CoreWebView2.PostWebMessageAsJson(json);
                 string script = "try{ if(window.smartNapUpdate){ window.smartNapUpdate(" + json + "); } }catch(e){ console.error('Smart Nap direct state failed', e); }";
@@ -11066,9 +14472,19 @@ internal static class SmartBackgroundNap
             state.AppVersion = AppVersion;
             state.Creator = CreatorLine;
             state.Language = String.IsNullOrWhiteSpace(uiLanguage) ? "" : uiLanguage;
+            state.ThemeMode = String.IsNullOrWhiteSpace(uiThemeMode) ? "system" : uiThemeMode;
+            state.WindowMaterialMode = String.IsNullOrWhiteSpace(uiWindowMaterialMode) ? "system" : uiWindowMaterialMode;
+            state.EffectiveWindowMaterial = ResolveEffectiveWindowMaterial(uiWindowMaterialMode);
+            state.WindowMaterialSupported = IsAppliedWindowMaterialSupported();
             state.FirstRun = String.IsNullOrWhiteSpace(uiLanguage);
+            state.LowImpactRuntimeAvailable = true;
+            state.LowImpactRuntimeActive = lowImpactRuntimeActive;
+            state.LowImpactRuntimeReason = lowImpactRuntimeReason ?? "";
+            state.LowImpactRuntimeCadenceSeconds = lowImpactRuntimeCadenceSeconds;
             state.AutoMode = autoInstalled;
+            state.AutoInstalled = autoInstalled;
             state.Startup = startupInstalled;
+            state.StartupInstalled = startupInstalled;
             state.SessionMode = GetSessionMode();
             PowerPlanSnapshot activePowerPlan = GetActivePowerPlan();
             PowerPlanSnapshot previousPowerPlan = LoadPreviousPowerPlan();
@@ -11190,6 +14606,62 @@ internal static class SmartBackgroundNap
             state.CoreIpcLastClientAt = coreService.IpcLastClientAt;
             state.CoreIpcLastCommand = coreService.IpcLastCommand;
             state.CoreIpcLastError = coreService.IpcLastError;
+            state.MemoryStabilityAvailable = coreService.MemoryStabilityAvailable;
+            state.MemoryStabilityRelevant = coreService.MemoryStabilityRelevant;
+            state.MemoryStabilityMode = coreService.MemoryStabilityMode;
+            state.MemoryStabilityState = coreService.MemoryStabilityState;
+            state.MemoryStabilitySummary = coreService.MemoryStabilitySummary;
+            state.MemoryStabilityDetail = coreService.MemoryStabilityDetail;
+            state.MemoryStabilityMemoryLoad = coreService.MemoryStabilityMemoryLoad;
+            state.MemoryStabilityAvailablePhysicalMB = coreService.MemoryStabilityAvailablePhysicalMB;
+            state.MemoryStabilityTotalPhysicalMB = coreService.MemoryStabilityTotalPhysicalMB;
+            state.MemoryStabilityCommitUsedMB = coreService.MemoryStabilityCommitUsedMB;
+            state.MemoryStabilityCommitLimitMB = coreService.MemoryStabilityCommitLimitMB;
+            state.MemoryStabilityCommitHeadroomMB = coreService.MemoryStabilityCommitHeadroomMB;
+            state.MemoryStabilityCommitHeadroomPercent = coreService.MemoryStabilityCommitHeadroomPercent;
+            state.MemoryStabilityPagefileStatus = coreService.MemoryStabilityPagefileStatus;
+            state.MemoryStabilityPagefileLimited = coreService.MemoryStabilityPagefileLimited;
+            state.MemoryStabilityLowMemorySignal = coreService.MemoryStabilityLowMemorySignal;
+            state.MemoryStabilityBrowserBurstRecommended = coreService.MemoryStabilityBrowserBurstRecommended;
+            state.MemoryStabilityTopProcess = coreService.MemoryStabilityTopProcess;
+            state.MemoryStabilityTopProcessPid = coreService.MemoryStabilityTopProcessPid;
+            state.MemoryStabilityTopProcessPrivateMB = coreService.MemoryStabilityTopProcessPrivateMB;
+            state.MemoryStabilityTopProcessWorkingSetMB = coreService.MemoryStabilityTopProcessWorkingSetMB;
+            state.MemoryStabilityBrowserProcessCount = coreService.MemoryStabilityBrowserProcessCount;
+            state.MemoryStabilityBrowserPrivateMB = coreService.MemoryStabilityBrowserPrivateMB;
+            state.MemoryStabilityBrowserWorkingSetMB = coreService.MemoryStabilityBrowserWorkingSetMB;
+            state.MemoryStabilityBrowserBurstState = coreService.MemoryStabilityBrowserBurstState;
+            state.MemoryStabilityHeavyRecentProcessCount = coreService.MemoryStabilityHeavyRecentProcessCount;
+            state.MemoryStabilitySignals = coreService.MemoryStabilitySignals ?? new List<string>();
+            state.SystemIntegrityAvailable = coreService.SystemIntegrityAvailable;
+            state.SystemIntegrityRelevant = coreService.SystemIntegrityRelevant;
+            state.SystemIntegrityMode = coreService.SystemIntegrityMode;
+            state.SystemIntegrityState = coreService.SystemIntegrityState;
+            state.SystemIntegritySummary = coreService.SystemIntegritySummary;
+            state.SystemIntegrityDetail = coreService.SystemIntegrityDetail;
+            state.SystemIntegrityBackupAvailable = coreService.SystemIntegrityBackupAvailable;
+            state.SystemIntegrityMmcssServiceRunning = coreService.SystemIntegrityMmcssServiceRunning;
+            state.SystemIntegrityMmcssServiceStatus = coreService.SystemIntegrityMmcssServiceStatus;
+            state.SystemIntegritySystemResponsiveness = coreService.SystemIntegritySystemResponsiveness;
+            state.SystemIntegritySystemResponsivenessState = coreService.SystemIntegritySystemResponsivenessState;
+            state.SystemIntegritySystemResponsivenessDetail = coreService.SystemIntegritySystemResponsivenessDetail;
+            state.SystemIntegrityHybridCpuDetected = coreService.SystemIntegrityHybridCpuDetected;
+            state.SystemIntegrityLogicalProcessorCount = coreService.SystemIntegrityLogicalProcessorCount;
+            state.SystemIntegrityHybridSchedulerState = coreService.SystemIntegrityHybridSchedulerState;
+            state.SystemIntegrityHybridSchedulerDetail = coreService.SystemIntegrityHybridSchedulerDetail;
+            state.SystemIntegritySelfThrottleEligible = coreService.SystemIntegritySelfThrottleEligible;
+            state.SystemIntegritySelfThrottleState = coreService.SystemIntegritySelfThrottleState;
+            state.SystemIntegritySelfThrottleDetail = coreService.SystemIntegritySelfThrottleDetail;
+            state.SystemIntegrityIssueCount = coreService.SystemIntegrityIssueCount;
+            state.SystemIntegrityRecommendationCount = coreService.SystemIntegrityRecommendationCount;
+            state.SystemIntegritySafeRecommendationCount = coreService.SystemIntegritySafeRecommendationCount;
+            state.SystemIntegrityOptionalRecommendationCount = coreService.SystemIntegrityOptionalRecommendationCount;
+            state.SystemIntegrityExperimentalRecommendationCount = coreService.SystemIntegrityExperimentalRecommendationCount;
+            state.SystemIntegrityRestartRecommendationCount = coreService.SystemIntegrityRestartRecommendationCount;
+            state.SystemIntegrityApplyBlockedRecommendationCount = coreService.SystemIntegrityApplyBlockedRecommendationCount;
+            state.SystemIntegrityRecommendations = coreService.SystemIntegrityRecommendations ?? new List<Dictionary<string, object>>();
+            state.SystemIntegritySignals = coreService.SystemIntegritySignals ?? new List<string>();
+            state.SystemIntegrityIssues = coreService.SystemIntegrityIssues ?? new List<string>();
             state.SessionAgentAvailable = sessionAgent.Available;
             state.SessionAgentHealth = sessionAgent.Health;
             state.SessionAgentState = sessionAgent.State;
@@ -11268,6 +14740,7 @@ internal static class SmartBackgroundNap
             state.HardwareMemoryLoad = hardware.MemoryLoad;
             state.HardwareCpuClockMhz = hardware.CpuClockCurrentMhz;
             state.HardwareCpuMaxMhz = hardware.CpuClockMaxMhz;
+            ApplySessionOptimizationSnapshot(state, scoreMeta, sessionAgent, rows);
             state.AppTimelines = BuildAppTimelines(rows);
             state.Rows = rows;
             state.Events = BuildEvents(autoInstalled, heartbeat, lastEventAge, nextPass, coreService);
@@ -11298,6 +14771,168 @@ internal static class SmartBackgroundNap
             state.PostUpdateItems = GetPostUpdateNoticeItems();
             state.Logo = GetLogoDataUri();
             return state;
+        }
+
+        private void ApplySessionOptimizationSnapshot(WebDashboardState state, ScoreMeta meta, SessionAgentSnapshot sessionAgent, List<WebManagerRow> rows)
+        {
+            if (state == null) { return; }
+            List<WebManagerRow> safeRows = rows ?? new List<WebManagerRow>();
+            string gameName = ResolveSessionOptimizationGameName(state, meta, sessionAgent, safeRows);
+            if (String.IsNullOrWhiteSpace(gameName)) { return; }
+
+            bool gameContext = IsMemoryStabilityGamingContext(sessionAgent) ||
+                (sessionAgent != null && sessionAgent.ForegroundIsGame) ||
+                (meta != null && (meta.NetworkUdpGuardActive || meta.CpuBoundAssistActive)) ||
+                safeRows.Any(IsDashboardGameRow);
+            if (!gameContext) { return; }
+
+            int appCount = Math.Max(0, state.AppCount);
+            int processCount = Math.Max(0, state.ProcessCount);
+            int cpuActions = CountRowsWithAction(safeRows, "P OK");
+            int memoryActions = CountRowsWithAction(safeRows, "M OK") + CountRowsWithAction(safeRows, "T OK");
+            int ioActions = CountRowsWithAction(safeRows, "IO OK");
+            int ecoActions = CountRowsWithAction(safeRows, "E OK");
+            int vramPressureRows = safeRows.Count(row => row != null && row.VramPressureActive);
+            bool cpuProtected = (meta != null && meta.CpuBoundAssistActive) || safeRows.Any(row => row != null && row.CpuBoundAssist) || cpuActions > 0;
+            bool networkReady = state.NetworkUdpGuard && !String.IsNullOrWhiteSpace(state.NetworkUdpGuardGame);
+            bool networkActive = state.NetworkUdpGuardActive && state.NetworkUdpGuardEndpoints > 0;
+            bool shaderReady = state.ShaderBoostEnabled && (!String.IsNullOrWhiteSpace(state.ShaderBoostGame) || state.ShaderBoostReadiness > 0 || state.ShaderBoostCacheLocatedCount > 0);
+            bool shaderBusy = IsActiveShaderWork(state.ShaderBoostSharedState) || IsActiveShaderWork(state.ShaderBoostCompilationState) || IsActiveShaderWork(state.ShaderBoostWarmupState);
+            bool loadShield = shaderBusy || (ioActions >= 2 && (state.ShaderBoostEnabled || shaderReady));
+            bool memoryPressure = state.MemoryStabilityRelevant ||
+                state.MemoryStabilityLowMemorySignal ||
+                String.Equals(state.MemoryStabilityState, "HighPressure", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(state.MemoryStabilityState, "CriticalPressure", StringComparison.OrdinalIgnoreCase);
+            double totalPhysicalMB = state.MemoryStabilityTotalPhysicalMB > 0 ? state.MemoryStabilityTotalPhysicalMB : state.HardwareRamTotalMB;
+            double reserveMB = ComputeSessionMemoryReserveMB(totalPhysicalMB);
+
+            int features = 0;
+            if (cpuProtected) { features++; }
+            if (reserveMB > 0 || memoryPressure || memoryActions > 0) { features++; }
+            if (networkReady || networkActive) { features++; }
+            if (shaderReady || shaderBusy) { features++; }
+            if (loadShield || ioActions > 0) { features++; }
+            if (appCount > 0 || processCount > 0 || ecoActions > 0) { features++; }
+
+            state.SessionOptimizationActive = true;
+            state.SessionOptimizationGame = gameName;
+            state.SessionOptimizationFeatureCount = features;
+            state.SessionOptimizationAppCount = appCount;
+            state.SessionOptimizationProcessCount = processCount;
+            state.SessionOptimizationMemoryReserveMB = reserveMB;
+            state.SessionOptimizationMemoryPressure = state.MemoryStabilityState ?? "";
+            state.SessionOptimizationLoadShieldActive = loadShield;
+            state.SessionOptimizationLoadShieldReason = shaderBusy ? "shader-work" : (ioActions > 0 ? "io-pressure" : "");
+            state.SessionOptimizationCpuState = cpuProtected ? "Protected" : "Monitoring";
+            state.SessionOptimizationMemoryState = memoryPressure ? "Protected" : (reserveMB > 0 ? "Reserve" : "Monitoring");
+            state.SessionOptimizationNetworkState = networkActive ? "Active" : (networkReady ? "Ready" : "Waiting");
+            state.SessionOptimizationShaderState = shaderBusy ? "Preparing" : (shaderReady ? "Tracking" : "Waiting");
+            state.SessionOptimizationStorageState = loadShield ? "Protected" : (ioActions > 0 ? "Controlled" : "Normal");
+            state.SessionOptimizationBackgroundState = appCount > 0 ? "Controlled" : "Monitoring";
+            state.SessionOptimizationAdaptiveIntensity = ResolveSessionAdaptiveIntensity(memoryPressure, loadShield, cpuProtected, networkActive, vramPressureRows, appCount);
+            state.SessionOptimizationAdaptiveReason = BuildSessionAdaptiveReason(memoryPressure, loadShield, cpuProtected, networkActive, vramPressureRows);
+        }
+
+        private static string ResolveSessionOptimizationGameName(WebDashboardState state, ScoreMeta meta, SessionAgentSnapshot sessionAgent, List<WebManagerRow> rows)
+        {
+            List<string> candidates = new List<string>();
+            if (meta != null)
+            {
+                candidates.Add(meta.NetworkUdpGuardGame);
+                candidates.Add(meta.CpuBoundAssistGame);
+                candidates.Add(meta.RadarTop);
+            }
+            if (state != null)
+            {
+                candidates.Add(state.NetworkUdpGuardGame);
+                candidates.Add(state.CpuBoundAssistGame);
+                candidates.Add(state.ShaderBoostGame);
+                candidates.Add(state.IntentName);
+            }
+            if (sessionAgent != null && (sessionAgent.ForegroundIsGame || IsMemoryStabilityGamingContext(sessionAgent)))
+            {
+                string foreground = NormalizeSessionGameCandidate(sessionAgent.ForegroundProcessName, sessionAgent.ForegroundPath);
+                if (!String.IsNullOrWhiteSpace(foreground)) { return foreground; }
+            }
+            foreach (WebManagerRow row in rows ?? new List<WebManagerRow>())
+            {
+                if (row == null || !IsDashboardGameRow(row)) { continue; }
+                string fromRow = NormalizeSessionGameCandidate(String.IsNullOrWhiteSpace(row.ProcessName) ? row.Name : row.ProcessName, row.Path);
+                if (!String.IsNullOrWhiteSpace(fromRow)) { return fromRow; }
+            }
+            foreach (string candidate in candidates)
+            {
+                string normalized = NormalizeSessionGameCandidate(candidate, "");
+                if (!String.IsNullOrWhiteSpace(normalized)) { return normalized; }
+            }
+            return "";
+        }
+
+        private static string NormalizeSessionGameCandidate(string processName, string path)
+        {
+            string clean = CleanGameDisplayName(processName);
+            if (String.IsNullOrWhiteSpace(clean) || IsBlockedNetworkUdpGameName(clean)) { return ""; }
+            if (clean.Equals("discovery", StringComparison.OrdinalIgnoreCase) && PathHasDashboardGameFragment(path)) { return "THE FINALS"; }
+            if (IsDashboardGameProcessName(clean) || PathHasDashboardGameFragment(path)) { return FriendlySessionGameName(clean); }
+            return "";
+        }
+
+        private static string FriendlySessionGameName(string cleanName)
+        {
+            string clean = CleanGameDisplayName(cleanName);
+            if (clean.Equals("discovery", StringComparison.OrdinalIgnoreCase)) { return "THE FINALS"; }
+            if (String.IsNullOrWhiteSpace(clean)) { return ""; }
+            return clean;
+        }
+
+        private static int CountRowsWithAction(List<WebManagerRow> rows, string token)
+        {
+            if (rows == null || String.IsNullOrWhiteSpace(token)) { return 0; }
+            return rows.Count(row => row != null && (row.Action ?? "").IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        private static bool IsActiveShaderWork(string value)
+        {
+            string text = (value ?? "").Trim().ToLowerInvariant();
+            if (String.IsNullOrWhiteSpace(text)) { return false; }
+            return text.IndexOf("prepar", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("warm", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("compil", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("refresh", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("loading", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("rebuild", StringComparison.Ordinal) >= 0;
+        }
+
+        private static double ComputeSessionMemoryReserveMB(double totalPhysicalMB)
+        {
+            if (totalPhysicalMB <= 0) { return 0; }
+            double reserve;
+            if (totalPhysicalMB <= 6144) { reserve = 768; }
+            else if (totalPhysicalMB <= 9216) { reserve = 1280; }
+            else if (totalPhysicalMB <= 18432) { reserve = 1536; }
+            else if (totalPhysicalMB <= 32768) { reserve = 2048; }
+            else { reserve = 3072; }
+            reserve = Math.Min(reserve, totalPhysicalMB * 0.18);
+            return Math.Round(Math.Max(512, reserve), 1);
+        }
+
+        private static string ResolveSessionAdaptiveIntensity(bool memoryPressure, bool loadShield, bool cpuProtected, bool networkActive, int vramPressureRows, int appCount)
+        {
+            if (memoryPressure || vramPressureRows > 0 || (loadShield && appCount >= 6)) { return "Deep"; }
+            if (loadShield || cpuProtected || networkActive || appCount >= 4) { return "Balanced"; }
+            return "Light";
+        }
+
+        private static string BuildSessionAdaptiveReason(bool memoryPressure, bool loadShield, bool cpuProtected, bool networkActive, int vramPressureRows)
+        {
+            List<string> reasons = new List<string>();
+            if (memoryPressure) { reasons.Add("memory-pressure"); }
+            if (vramPressureRows > 0) { reasons.Add("vram-priority"); }
+            if (loadShield) { reasons.Add("load-shield"); }
+            if (cpuProtected) { reasons.Add("cpu-bound"); }
+            if (networkActive) { reasons.Add("zero-ping"); }
+            if (reasons.Count == 0) { reasons.Add("game-session"); }
+            return String.Join("+", reasons);
         }
 
         private void ReconcileNetworkUdpGuardMeta(ScoreMeta meta, List<WebManagerRow> rows, bool enabled)
@@ -11468,7 +15103,7 @@ internal static class SmartBackgroundNap
             try
             {
                 if (!File.Exists(scorePath)) { LoadRadarMeta(meta); return meta; }
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json)) { LoadRadarMeta(meta); return meta; }
                 IDictionary<string, object> root = JsonCompat.DeserializeObject(json);
                 if (root == null) { LoadRadarMeta(meta); return meta; }
@@ -11586,7 +15221,7 @@ internal static class SmartBackgroundNap
             try
             {
                 if (meta == null || !File.Exists(radarPath)) { return; }
-                IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(radarPath, Encoding.UTF8));
+                IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(radarPath, Encoding.UTF8));
                 object items = null;
                 System.Collections.IEnumerable enumerable = root != null && root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
                 if (enumerable == null || items is string) { return; }
@@ -11666,7 +15301,7 @@ internal static class SmartBackgroundNap
             try
             {
                 if (String.IsNullOrWhiteSpace(previewPath) || !File.Exists(previewPath)) { return summary; }
-                IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(previewPath, Encoding.UTF8));
+                IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(previewPath, Encoding.UTF8));
                 if (root == null) { return summary; }
                 object items;
                 System.Collections.IEnumerable enumerable = root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
@@ -11761,14 +15396,15 @@ internal static class SmartBackgroundNap
         private List<string> BuildEvents(bool autoInstalled, string heartbeat, string lastEventAge, string nextPass, CoreServiceSnapshot coreService)
         {
             List<string> events = new List<string>();
+            HashSet<string> eventSignatures = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!String.IsNullOrWhiteSpace(activeUiEventLine))
             {
-                events.Add(activeUiEventLine);
+                AddDashboardEvent(events, eventSignatures, activeUiEventLine);
             }
-            events.Add("LIVE " + heartbeat + "  event " + lastEventAge + "  next " + nextPass);
+            AddDashboardEvent(events, eventSignatures, "LIVE " + heartbeat + "  event " + lastEventAge + "  next " + nextPass);
             if (coreService != null && (coreService.NeedsAttention || coreService.AutoTaskKicked || String.Equals(coreService.Health, "Recovering", StringComparison.OrdinalIgnoreCase)))
             {
-                events.Add(DateTime.Now.ToString("HH:mm:ss", CultureInfo.CurrentCulture) +
+                AddDashboardEvent(events, eventSignatures, DateTime.Now.ToString("HH:mm:ss", CultureInfo.CurrentCulture) +
                     " action=core-service health=" + SanitizeLogToken(coreService.Health) +
                     " status=" + SanitizeLogToken(coreService.Status) +
                     " operation=" + SanitizeLogToken(coreService.Action) +
@@ -11776,14 +15412,42 @@ internal static class SmartBackgroundNap
             }
             if (autoInstalled)
             {
-                events.Add("WATCH motor automatico ativo; ciclos e foco protegidos");
+                AddDashboardEvent(events, eventSignatures, "WATCH motor automatico ativo; ciclos e foco protegidos");
             }
             List<string> lines = ReadLastLines(logPath, 10);
             for (int i = lines.Count - 1; i >= 0; i--)
             {
-                events.Add(FormatActivityLine(lines[i]));
+                AddDashboardEvent(events, eventSignatures, FormatActivityLine(lines[i]));
             }
             return events;
+        }
+
+        private static void AddDashboardEvent(List<string> events, HashSet<string> signatures, string line)
+        {
+            if (events == null || String.IsNullOrWhiteSpace(line)) { return; }
+            string signature = BuildDashboardEventSignature(line);
+            if (!String.IsNullOrWhiteSpace(signature) && signatures != null)
+            {
+                if (signatures.Contains(signature)) { return; }
+                signatures.Add(signature);
+            }
+            events.Add(line);
+        }
+
+        private static string BuildDashboardEventSignature(string line)
+        {
+            if (String.IsNullOrWhiteSpace(line)) { return ""; }
+            Match match = Regex.Match(line, @"\bPOLICY\b\s+(?<process>.*?)\s*->\s*(?<policy>[A-Za-z]+)", RegexOptions.IgnoreCase);
+            if (!match.Success) { return ""; }
+            string process = NormalizeDashboardEventSignatureToken(match.Groups["process"].Value);
+            string policy = NormalizeDashboardEventSignatureToken(match.Groups["policy"].Value);
+            if (String.IsNullOrWhiteSpace(process) || String.IsNullOrWhiteSpace(policy)) { return ""; }
+            return "policy|" + process + "|" + policy;
+        }
+
+        private static string NormalizeDashboardEventSignatureToken(string value)
+        {
+            return Regex.Replace(value ?? "", @"[\s_]+", " ").Trim().ToLowerInvariant();
         }
 
         private string BuildLastEventAgeText()
@@ -11818,7 +15482,7 @@ internal static class SmartBackgroundNap
             try
             {
                 if (!File.Exists(configPath)) { return fallbackIntervalMinutes; }
-                IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(configPath, Encoding.UTF8));
+                IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(configPath, Encoding.UTF8));
                 object automationObject;
                 if (root == null || !root.TryGetValue("Automation", out automationObject)) { return fallbackIntervalMinutes; }
                 IDictionary<string, object> automation = automationObject as IDictionary<string, object>;
@@ -11865,7 +15529,7 @@ internal static class SmartBackgroundNap
             try
             {
                 if (!File.Exists(scorePath)) { return rows; }
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json)) { return rows; }
                 IDictionary<string, object> root = JsonCompat.DeserializeObject(json);
                 if (root == null) { return rows; }
@@ -12139,21 +15803,9 @@ internal static class SmartBackgroundNap
 
         private List<string> ReadLastLines(string path, int maxLines)
         {
-            List<string> result = new List<string>();
-            try
-            {
-                if (!File.Exists(path)) { return result; }
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - maxLines);
-                for (int i = start; i < lines.Length; i++)
-                {
-                    if (!String.IsNullOrWhiteSpace(lines[i])) { result.Add(lines[i]); }
-                }
-            }
-            catch
-            {
-            }
-            return result;
+            return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+                ? SmartBackgroundNap.ReadOperationalLogLines(maxLines)
+                : SmartBackgroundNap.ReadTailLines(path, maxLines);
         }
 
         private string FormatActivityLine(string line)
@@ -12376,108 +16028,78 @@ internal static class SmartBackgroundNap
             return value.ToString("0.0", CultureInfo.CurrentCulture);
         }
 
-        private string LoadDashboardHtml()
+        private void OnFrontendWebResourceRequested(object sender, CoreWebView2WebResourceRequestedEventArgs args)
         {
             try
             {
-                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(ResourcePrefix + "dashboard_html"))
+                Uri uri;
+                if (!Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out uri) ||
+                    !String.Equals(uri.Host, "app.smartnap.local", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (stream == null) { return ""; }
-                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        return reader.ReadToEnd();
-                    }
+                    return;
                 }
+
+                string path = Uri.UnescapeDataString(uri.AbsolutePath ?? "").TrimStart('/').Replace('\\', '/');
+                if (String.IsNullOrWhiteSpace(path)) { path = "index.html"; }
+                if (path.Contains("..", StringComparison.Ordinal))
+                {
+                    args.Response = CreateFrontendResponse(Array.Empty<byte>(), 400, "Bad Request", "text/plain; charset=utf-8", false);
+                    return;
+                }
+
+                byte[] content;
+                if (!modernFrontendResources.Value.TryGetValue(path, out content))
+                {
+                    args.Response = CreateFrontendResponse(Encoding.UTF8.GetBytes("Smart Nap UI resource not found."), 404, "Not Found", "text/plain; charset=utf-8", false);
+                    return;
+                }
+
+                args.Response = CreateFrontendResponse(content, 200, "OK", GetFrontendContentType(path), !String.Equals(path, "index.html", StringComparison.OrdinalIgnoreCase));
             }
             catch
             {
-                return "";
+                args.Response = CreateFrontendResponse(Encoding.UTF8.GetBytes("Smart Nap UI resource error."), 500, "Internal Server Error", "text/plain; charset=utf-8", false);
             }
         }
 
-        private string BuildHtml()
+        private CoreWebView2WebResourceResponse CreateFrontendResponse(byte[] content, int statusCode, string reason, string contentType, bool immutable)
         {
-            string dashboardHtml = LoadDashboardHtml();
-            if (!String.IsNullOrWhiteSpace(dashboardHtml))
-            {
-                return dashboardHtml;
-            }
+            string cacheControl = immutable ? "public, max-age=31536000, immutable" : "no-cache";
+            string headers = "Content-Type: " + contentType + "\r\n" +
+                "Cache-Control: " + cacheControl + "\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "Content-Security-Policy: default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n";
+            return webView.CoreWebView2.Environment.CreateWebResourceResponse(
+                new MemoryStream(content ?? Array.Empty<byte>(), false),
+                statusCode,
+                reason,
+                headers);
+        }
 
-            return @"<!doctype html>
-<html>
-<head>
-<meta charset='utf-8'>
-<meta http-equiv='Content-Security-Policy' content=""default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline';"">
-<style>
-:root{color-scheme:dark;--bg:#05090f;--rail:#08101c;--panel:#0d1726;--panel2:#101d30;--line:#263851;--text:#f3f7fb;--soft:#93a5bd;--muted:#607086;--amber:#ffa12b;--green:#28d082;--blue:#4091ff;--red:#eb464e}
-*{box-sizing:border-box} body{margin:0;background:#05090f;color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;overflow:hidden} button{font:inherit}
-.shell{height:100vh;min-height:0;border:1px solid var(--amber);display:grid;grid-template-rows:minmax(0,1fr);background:linear-gradient(135deg,#05090f,#07101d 55%,#080b12)}
-.chrome{display:none}.brand{display:flex;align-items:center;gap:10px;padding-left:20px}.brand img{width:31px;height:31px;object-fit:contain}.brand b{font-size:14px}.brand span{display:block;font-size:10px;color:#6c7e96;font-weight:700;margin-top:1px}.win{display:flex;align-items:center;gap:6px;padding-right:15px}.win button{width:34px;height:28px;border:1px solid transparent;background:#04080e;color:#9fb0c8;border-radius:5px;cursor:pointer}.win button:hover{border-color:#31445f;background:#101b2a;color:#fff}
-.body{display:grid;grid-template-columns:86px 1fr;min-height:0}.rail{background:var(--rail);padding-top:18px;display:flex;flex-direction:column;align-items:center;gap:12px;min-height:0}.nav{width:52px;height:48px;border-radius:8px;border:1px solid #17283f;background:#0a1422;color:#9eb0c8;display:grid;place-items:center;cursor:pointer}.nav.active{border-color:#6a4b1b;background:#211b13;color:var(--amber)}.nav:hover{border-color:#3b5679;color:#fff}.nav svg{width:21px;height:21px}.ver{margin-top:auto;margin-bottom:20px;color:#64768e;font-size:10px;font-weight:700}
-.main{padding:12px 22px 8px 22px;display:grid;grid-template-rows:54px 220px 88px minmax(0,1fr);gap:0;min-height:0}.top{display:grid;grid-template-columns:1fr auto;align-items:center}.title h1{margin:0;font-size:24px}.title p{margin:4px 0 0;color:var(--soft);font-size:13px}.pills{display:flex;align-items:center;gap:10px}.pill{border:1px solid #263a55;background:#101c2e;color:#aebdd0;border-radius:999px;padding:7px 11px;font-size:12px;font-weight:700}.pill.good{border-color:#1d674b;background:#113928;color:var(--green)}.pill.warn{border-color:#714323;background:#2c1d12;color:var(--amber)}
-.hero{position:relative;overflow:hidden;display:grid;grid-template-columns:1fr 420px;gap:18px;border-radius:8px;border:1px solid #253852;background:linear-gradient(135deg,#0d1726,#08111e 58%,#0b0e14);padding:18px 24px}.hero:before{content:'';position:absolute;inset:0;background:linear-gradient(115deg,rgba(255,161,43,.13),transparent 38%),linear-gradient(290deg,rgba(64,145,255,.14),transparent 45%);pointer-events:none}.hero>*{position:relative}.hero h2{margin:0;font-size:31px;line-height:1.06}.hero p{margin:8px 0 16px;color:var(--soft);font-size:14px}.chips{display:flex;gap:8px}.chip{border-radius:6px;background:#1c2a40;color:#dbe6f5;font-weight:800;font-size:11px;padding:7px 11px}.chip:nth-child(2){color:var(--amber)}.chip:nth-child(3){color:var(--green)}.chip:nth-child(4){color:#b28cff}
-.control{border:1px solid #324864;background:linear-gradient(160deg,rgba(12,21,35,.96),rgba(8,16,28,.94));border-radius:8px;padding:16px;box-shadow:0 18px 38px rgba(0,0,0,.26);display:grid;grid-template-rows:auto auto 1fr auto;gap:10px}.engineHead{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}.control h3{font-size:22px;margin:0}.state{display:inline-flex;border-radius:999px;background:#123a2a;color:var(--green);font-weight:900;font-size:11px;padding:6px 10px;white-space:nowrap}.detail{color:var(--soft);font-size:12px;line-height:1.35;overflow:hidden}.engineStats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.engineStats div{border:1px solid #233650;background:#0b1728;border-radius:7px;padding:8px 9px;min-width:0}.engineStats small{display:block;color:#71839c;font-size:10px;font-weight:800;text-transform:uppercase}.engineStats b{display:block;margin-top:3px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.bar{height:5px;border:1px solid #4a5e78;background:#17263a;overflow:hidden}.bar i{display:block;width:0;height:100%;background:var(--amber)}.busy .bar i{width:100%;animation:run 1.2s linear infinite;background:linear-gradient(90deg,var(--amber),var(--green),var(--blue))}@keyframes run{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
-.actions{display:grid;grid-template-columns:1.2fr 1fr .72fr;gap:8px}.btn{height:38px;border-radius:6px;border:1px solid #31445f;background:#142238;color:#f4f7fb;font-weight:800;cursor:pointer}.btn.primary{background:var(--amber);border-color:var(--amber);color:#151515}.btn.danger{background:var(--red);border-color:var(--red);color:#fff}.btn:hover{filter:brightness(1.08)}
-.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:12px}.card{border:1px solid #263851;border-radius:8px;background:linear-gradient(135deg,#101d30,#0b1422);padding:9px 16px;position:relative;overflow:hidden}.card:before{content:'';position:absolute;left:0;top:0;width:100%;height:3px;background:var(--blue)}.card:nth-child(2):before{background:var(--green)}.card:nth-child(3):before{background:var(--amber)}.card:nth-child(4):before{background:var(--blue)}.card small{display:block;color:var(--soft);font-size:12px}.card b{display:block;margin-top:6px;font-size:19px}
-.live{display:grid;grid-template-columns:2.2fr 1fr;gap:14px;margin-top:12px;min-height:0}.panel{border:1px solid #263851;border-radius:8px;background:linear-gradient(135deg,#0f1b2c,#0a1320);padding:14px;min-height:0;overflow:hidden}.panel h3{margin:0 0 10px;font-size:18px}.table{height:calc(100% - 36px);display:grid;grid-template-rows:28px minmax(0,1fr);overflow:hidden;border:1px solid #1c3049;border-radius:7px}.thead,.row{display:grid;grid-template-columns:2fr .58fr .8fr .58fr .58fr 3.15fr;align-items:center}.thead{height:28px;background:#142238;color:#9db0c9;font-size:11px;font-weight:800}.row{min-height:30px;border-top:1px solid #1b2b42;font-size:11px;color:#dbe5f2}.row:nth-child(odd){background:#0b1524}.row span{padding:0 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#rows{min-height:0;overflow:auto;scrollbar-color:#2b405e #09111e;scrollbar-width:thin}.actionsCell{display:flex;align-items:center;gap:3px;padding:0 7px!important;overflow:hidden}.badge{display:inline-flex;align-items:center;height:20px;border-radius:5px;border:1px solid #2b405e;background:#111f33;color:#cfe0f5;padding:0 5px;font-size:9px;font-weight:900;flex:0 0 auto}.badge.ok{border-color:#166447;background:#0e3327;color:var(--green)}.badge.cool{border-color:#655023;background:#2a2113;color:var(--amber)}.badge.skip{border-color:#40536d;color:#8fa1ba}.badge.deep{border-color:#8d5a18;background:#2b1d10;color:var(--amber)}.badge.balanced{border-color:#1a5d86;background:#0d263b;color:#58b9ff}.badge.light{border-color:#355178;background:#111f33;color:#b8c8dc}.goodtxt{color:var(--green);font-weight:800}.amber{color:var(--amber)}.status{display:none}
-.feedbox{height:calc(100% - 36px);border:1px solid #1c3049;border-radius:7px;background:#09111e;padding:10px;overflow:auto;font-family:Consolas,monospace;font-size:11px;line-height:1.38;white-space:pre;color:#e5edf7;scrollbar-color:#2b405e #09111e;scrollbar-width:thin}.footer{display:none}
-</style>
-</head>
-<body>
-<div class='shell'>
-  <div class='chrome' onmousedown=""send('drag')"">
-    <div class='brand'><img id='logo'><div><b>SMART NAP</b><span>BACKGROUND CONTROL</span></div></div>
-    <div class='win'><button onclick=""send('minimize');event.stopPropagation()"">_</button><button onclick=""send('close');event.stopPropagation()"">X</button></div>
-  </div>
-  <div class='body'>
-    <aside class='rail'>
-      <button class='nav active' title='Dashboard'><svg viewBox='0 0 24 24'><path fill='currentColor' d='M3 11.5 12 4l9 7.5v8.5h-6v-5H9v5H3z'/></svg></button>
-      <button class='nav' title='Nap Score' onclick=""send('score')""><svg viewBox='0 0 24 24'><path fill='currentColor' d='M4 19h16v2H4zM6 10h3v7H6zm5-5h3v12h-3zm5 8h3v4h-3z'/></svg></button>
-      <button class='nav' title='Activity Log' onclick=""send('log')""><svg viewBox='0 0 24 24'><path fill='currentColor' d='M5 4h14v16H5zm3 4v2h8V8zm0 4v2h8v-2zm0 4v2h5v-2z'/></svg></button>
-      <button class='nav' title='Local Files' onclick=""send('folder')""><svg viewBox='0 0 24 24'><path fill='currentColor' d='M3 6h7l2 2h9v10H3z'/></svg></button>
-      <button class='nav' title='GitHub' onclick=""send('github')""><svg viewBox='0 0 24 24'><path fill='currentColor' d='M12 2a10 10 0 0 0-3 19c.5.1.7-.2.7-.5v-2c-3 .6-3.6-1.2-3.6-1.2-.5-1.1-1.1-1.4-1.1-1.4-.9-.6.1-.6.1-.6 1 .1 1.6 1.1 1.6 1.1.9 1.5 2.4 1.1 3 .8.1-.7.4-1.1.7-1.3-2.4-.3-4.9-1.2-4.9-5A3.9 3.9 0 0 1 6.5 7c-.1-.3-.5-1.4.1-2.8 0 0 .9-.3 3 1.1a10.3 10.3 0 0 1 5.4 0c2.1-1.4 3-1.1 3-1.1.6 1.4.2 2.5.1 2.8a3.9 3.9 0 0 1 1 2.7c0 3.9-2.5 4.8-4.9 5.1.4.3.8 1 .8 2v3c0 .3.2.6.8.5A10 10 0 0 0 12 2z'/></svg></button>
-      <div class='ver' id='version'>v0.0.0</div>
-    </aside>
-    <main class='main'>
-      <section class='top'><div class='title'><h1>Dashboard</h1><p>Smart Background Nap</p></div><div class='pills'><span class='pill' id='live'>LIVE</span><span class='pill' id='motor'>MOTOR</span><span class='pill' id='startup'>STARTUP</span></div></section>
-      <section class='hero'>
-        <div><h2>Background apps under control</h2><p>Open apps stay quiet while your active window keeps priority.</p><div class='chips'><span class='chip'>CPU</span><span class='chip'>RAM</span><span class='chip'>EcoQoS</span><span class='chip'>Wake restore</span></div></div>
-        <div class='control' id='control'><div class='engineHead'><h3 id='actionTitle'>Nap Engine</h3><span class='state' id='state'>READY</span></div><div class='detail' id='detail'>Waiting.</div><div class='engineStats'><div><small>Pass</small><b id='enginePass'>-</b></div><div><small>Next</small><b id='engineNext'>-</b></div><div><small>Event</small><b id='engineEvent'>-</b></div><div><small>UI</small><b id='engineBeat'>-</b></div></div><div class='bar'><i></i></div><div class='actions'><button class='btn primary' id='apply' onclick=""send('apply')"">Otimizar agora</button><button class='btn' id='motorBtn' onclick=""send('toggleMotor')"">Pausar motor</button><button class='btn' onclick=""send('restore')"">Restore</button></div></div>
-      </section>
-      <section class='cards'><div class='card'><small>Auto mode</small><b id='autoCard'>-</b></div><div class='card'><small>Managed apps</small><b id='managedCard'>-</b></div><div class='card'><small>Smart Learning</small><b id='learningCard'>-</b></div><div class='card'><small>Last event</small><b id='lastCard'>-</b></div><div class='card'><small>Last result</small><b id='resultCard'>-</b></div></section>
-      <section class='live'><div class='panel'><h3>Live Manager</h3><div class='table'><div class='thead'><span>App</span><span>Score</span><span>Delta</span><span>CPU</span><span>Bursts</span><span>Action</span></div><div id='rows'></div></div><div class='status' id='managerStatus'>Waiting for score data.</div></div><div class='panel'><h3>Event Stream</h3><div class='feedbox' id='events'></div><div class='status'><button class='btn' onclick=""send('toggleStartup')"">Startup</button> <button class='btn' onclick=""send('safety')"">Safety</button> <button class='btn' onclick=""send('config')"">Config</button></div></div></section>
-      <footer class='footer' id='creator'></footer>
-    </main>
-  </div>
-</div>
-<script>
-function send(action){ if(window.chrome&&chrome.webview){ chrome.webview.postMessage({action:action}); } }
-function txt(id,v){ const e=document.getElementById(id); if(e)e.textContent=v; }
-function cls(id,c){ const e=document.getElementById(id); if(e)e.className=c; }
-function smartNapUpdate(s){
- document.body.classList.toggle('busy',!!s.Busy);
- document.getElementById('control').classList.toggle('busy',!!s.Busy);
- if(s.Logo){ document.getElementById('logo').src=s.Logo; }
- txt('version','v'+s.AppVersion); txt('creator',s.Creator); txt('actionTitle',s.Title); txt('detail',s.Detail); txt('state',s.RunState);
- txt('enginePass',s.Managed+' apps'); txt('engineNext',s.NextPass); txt('engineEvent',s.LastEventAge); txt('engineBeat',s.Heartbeat);
- txt('autoCard',s.AutoMode?'On':'Off'); txt('managedCard',s.Managed+' apps'); txt('learningCard',s.Learning?'On':'Off'); txt('lastCard',s.LastRun); txt('resultCard',s.Result);
- txt('motorBtn',s.AutoMode?'Pausar motor':'Retomar motor'); txt('apply',s.CanStop?'Cancelar passe':'Otimizar agora');
- document.getElementById('apply').className=s.CanStop?'btn danger':'btn primary';
- cls('motor',s.AutoMode?'pill good':'pill warn'); txt('motor',s.AutoMode?'MOTOR ACTIVE':'MANUAL');
- cls('startup',s.Startup?'pill good':'pill'); txt('startup',s.Startup?'STARTUP ON':'STARTUP OFF'); cls('live','pill good'); txt('live','LIVE '+s.Heartbeat);
- const rows=document.getElementById('rows'); rows.innerHTML='';
- (s.Rows||[]).forEach(r=>{ const d=document.createElement('div'); d.className='row'; d.innerHTML='<span>'+esc(r.Name)+'</span><span class=""goodtxt"">'+esc(r.Score)+'</span><span class=""amber"">'+esc(r.Delta)+'</span><span>'+esc(r.Cpu)+'</span><span>'+esc(r.Bursts)+'</span><span class=""actionsCell"">'+actionBadges(r.Action)+'</span>'; rows.appendChild(d); });
- if(!s.Rows||s.Rows.length===0){ rows.innerHTML='<div class=""row""><span>No managed entries yet.</span><span></span><span></span><span></span><span></span><span></span></div>'; }
- txt('managerStatus',(s.Rows&&s.Rows.length)?('Tracking latest pass: '+s.Rows.length+' managed entries.'):'Run a pass to populate live entries.');
- txt('events',(s.Events||[]).join('\n'));
-}
-function esc(v){return String(v==null?'':v).replace(/[&<>""']/g,function(m){if(m==='&')return '&amp;';if(m==='<')return '&lt;';if(m==='>')return '&gt;';if(m==='""')return '&quot;';return '&#39;';});}
-function actionBadges(v){return String(v||'').split('/').map(x=>x.trim()).filter(Boolean).map(x=>{const low=x.toLowerCase();let c='badge';if(low.indexOf('tier deep')===0)c+=' deep';else if(low.indexOf('tier balanced')===0)c+=' balanced';else if(low.indexOf('tier light')===0)c+=' light';else if(low.indexOf(' ok')>=0)c+=' ok';else if(low.indexOf('cooldown')>=0)c+=' cool';else if(low.indexOf('skip')>=0||low.indexOf('disabled')>=0)c+=' skip';let label=x.replace('SkippedBelowThreshold','Skip').replace(/^Tier /,'').replace(/^Eco /,'E ');return '<b class=""'+c+'"">'+esc(label)+'</b>';}).join('');}
-if(window.chrome&&chrome.webview){ chrome.webview.addEventListener('message',e=>smartNapUpdate(e.data)); }
-window.addEventListener('DOMContentLoaded',()=>send('ready'));
-</script>
-</body>
-</html>";
+        private static string GetFrontendContentType(string path)
+        {
+            string extension = Path.GetExtension(path ?? "").ToLowerInvariant();
+            switch (extension)
+            {
+                case ".html": return "text/html; charset=utf-8";
+                case ".css": return "text/css; charset=utf-8";
+                case ".js": return "text/javascript; charset=utf-8";
+                case ".json": return "application/json; charset=utf-8";
+                case ".svg": return "image/svg+xml";
+                case ".png": return "image/png";
+                case ".jpg":
+                case ".jpeg": return "image/jpeg";
+                case ".webp": return "image/webp";
+                case ".ico": return "image/x-icon";
+                case ".woff": return "font/woff";
+                case ".woff2": return "font/woff2";
+                default: return "application/octet-stream";
+            }
+        }
+
+        private static string BuildMissingModernFrontendHtml()
+        {
+            return @"<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Smart Nap</title></head><body style='margin:0;background:#050505;color:#f5f5f7;font-family:Segoe UI,system-ui,sans-serif;display:grid;place-items:center;height:100vh'><section style='max-width:520px;padding:24px'><h1 style='margin:0 0 8px'>Interface do Smart Nap indisponível</h1><p style='margin:0;color:#aeaeb2;line-height:1.5'>Os recursos do frontend moderno não foram incluídos nesta build. Reinstale uma versão oficial completa.</p></section></body></html>";
         }
 
         private sealed class WebDashboardState
@@ -12485,9 +16107,15 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             public string AppVersion { get; set; }
             public string Creator { get; set; }
             public string Language { get; set; }
+            public string ThemeMode { get; set; }
+            public string WindowMaterialMode { get; set; }
+            public string EffectiveWindowMaterial { get; set; }
+            public bool WindowMaterialSupported { get; set; }
             public bool FirstRun { get; set; }
             public bool AutoMode { get; set; }
+            public bool AutoInstalled { get; set; }
             public bool Startup { get; set; }
+            public bool StartupInstalled { get; set; }
             public string SessionMode { get; set; }
             public string PowerPlanName { get; set; }
             public string PowerPlanGuid { get; set; }
@@ -12601,6 +16229,83 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             public string CoreIpcLastClientAt { get; set; }
             public string CoreIpcLastCommand { get; set; }
             public string CoreIpcLastError { get; set; }
+            public bool MemoryStabilityAvailable { get; set; }
+            public bool MemoryStabilityRelevant { get; set; }
+            public string MemoryStabilityMode { get; set; }
+            public string MemoryStabilityState { get; set; }
+            public string MemoryStabilitySummary { get; set; }
+            public string MemoryStabilityDetail { get; set; }
+            public int MemoryStabilityMemoryLoad { get; set; }
+            public double MemoryStabilityAvailablePhysicalMB { get; set; }
+            public double MemoryStabilityTotalPhysicalMB { get; set; }
+            public double MemoryStabilityCommitUsedMB { get; set; }
+            public double MemoryStabilityCommitLimitMB { get; set; }
+            public double MemoryStabilityCommitHeadroomMB { get; set; }
+            public int MemoryStabilityCommitHeadroomPercent { get; set; }
+            public string MemoryStabilityPagefileStatus { get; set; }
+            public bool MemoryStabilityPagefileLimited { get; set; }
+            public bool MemoryStabilityLowMemorySignal { get; set; }
+            public bool MemoryStabilityBrowserBurstRecommended { get; set; }
+            public string MemoryStabilityTopProcess { get; set; }
+            public int MemoryStabilityTopProcessPid { get; set; }
+            public double MemoryStabilityTopProcessPrivateMB { get; set; }
+            public double MemoryStabilityTopProcessWorkingSetMB { get; set; }
+            public int MemoryStabilityBrowserProcessCount { get; set; }
+            public double MemoryStabilityBrowserPrivateMB { get; set; }
+            public double MemoryStabilityBrowserWorkingSetMB { get; set; }
+            public string MemoryStabilityBrowserBurstState { get; set; }
+            public int MemoryStabilityHeavyRecentProcessCount { get; set; }
+            public List<string> MemoryStabilitySignals { get; set; }
+            public bool SystemIntegrityAvailable { get; set; }
+            public bool SystemIntegrityRelevant { get; set; }
+            public string SystemIntegrityMode { get; set; }
+            public string SystemIntegrityState { get; set; }
+            public string SystemIntegritySummary { get; set; }
+            public string SystemIntegrityDetail { get; set; }
+            public bool SystemIntegrityBackupAvailable { get; set; }
+            public bool SystemIntegrityMmcssServiceRunning { get; set; }
+            public string SystemIntegrityMmcssServiceStatus { get; set; }
+            public int SystemIntegritySystemResponsiveness { get; set; }
+            public string SystemIntegritySystemResponsivenessState { get; set; }
+            public string SystemIntegritySystemResponsivenessDetail { get; set; }
+            public bool SystemIntegrityHybridCpuDetected { get; set; }
+            public int SystemIntegrityLogicalProcessorCount { get; set; }
+            public string SystemIntegrityHybridSchedulerState { get; set; }
+            public string SystemIntegrityHybridSchedulerDetail { get; set; }
+            public bool SystemIntegritySelfThrottleEligible { get; set; }
+            public string SystemIntegritySelfThrottleState { get; set; }
+            public string SystemIntegritySelfThrottleDetail { get; set; }
+            public int SystemIntegrityIssueCount { get; set; }
+            public int SystemIntegrityRecommendationCount { get; set; }
+            public int SystemIntegritySafeRecommendationCount { get; set; }
+            public int SystemIntegrityOptionalRecommendationCount { get; set; }
+            public int SystemIntegrityExperimentalRecommendationCount { get; set; }
+            public int SystemIntegrityRestartRecommendationCount { get; set; }
+            public int SystemIntegrityApplyBlockedRecommendationCount { get; set; }
+            public List<Dictionary<string, object>> SystemIntegrityRecommendations { get; set; }
+            public List<string> SystemIntegritySignals { get; set; }
+            public List<string> SystemIntegrityIssues { get; set; }
+            public bool LowImpactRuntimeAvailable { get; set; }
+            public bool LowImpactRuntimeActive { get; set; }
+            public string LowImpactRuntimeReason { get; set; }
+            public int LowImpactRuntimeCadenceSeconds { get; set; }
+            public bool SessionOptimizationActive { get; set; }
+            public string SessionOptimizationGame { get; set; }
+            public int SessionOptimizationFeatureCount { get; set; }
+            public int SessionOptimizationAppCount { get; set; }
+            public int SessionOptimizationProcessCount { get; set; }
+            public double SessionOptimizationMemoryReserveMB { get; set; }
+            public string SessionOptimizationMemoryPressure { get; set; }
+            public bool SessionOptimizationLoadShieldActive { get; set; }
+            public string SessionOptimizationLoadShieldReason { get; set; }
+            public string SessionOptimizationCpuState { get; set; }
+            public string SessionOptimizationMemoryState { get; set; }
+            public string SessionOptimizationNetworkState { get; set; }
+            public string SessionOptimizationShaderState { get; set; }
+            public string SessionOptimizationStorageState { get; set; }
+            public string SessionOptimizationBackgroundState { get; set; }
+            public string SessionOptimizationAdaptiveIntensity { get; set; }
+            public string SessionOptimizationAdaptiveReason { get; set; }
             public bool SessionAgentAvailable { get; set; }
             public string SessionAgentHealth { get; set; }
             public string SessionAgentState { get; set; }
@@ -14138,16 +17843,23 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             string gameId = GetMapString(message, "gameId");
             GamePresetDefinition definition = GetGamePresetDefinitions().Find(delegate(GamePresetDefinition item) { return String.Equals(item.Id, gameId, StringComparison.OrdinalIgnoreCase); });
             if (definition == null) { return new RunResult(1, "Preset de jogo desconhecido."); }
+            string installPath = FindGameInstallPath(definition);
+            if (String.IsNullOrWhiteSpace(installPath))
+            {
+                return new RunResult(2, "Localize a pasta de " + definition.Name + " antes de aplicar o preset. Assim o Smart Nap só altera arquivos do jogo correto.");
+            }
 
             List<string> selectedSafeOptions = GetMapStringList(message, "safeOptions");
             List<string> selectedExperimentalOptions = GetMapStringList(message, "experimentalOptions");
             if (selectedSafeOptions.Count == 0) { selectedSafeOptions = new List<string>(definition.SafeOptions ?? new string[0]); }
             bool experimental = selectedExperimentalOptions.Count > 0 || GetBool(message, "experimental");
             int backupFiles = EnsureGamePresetFileBackups(definition);
+            GamePresetApplyResult recipeResult = ApplyGamePresetRecipe(definition, selectedSafeOptions, selectedExperimentalOptions);
 
             SaveGamePresetState(definition, experimental, selectedSafeOptions, selectedExperimentalOptions, backupFiles);
-            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
-            return new RunResult(0, "Preset de jogo salvo: " + definition.Name + ". O modo atual do motor foi mantido.");
+            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " changes=" + recipeResult.ChangedValues.ToString(CultureInfo.InvariantCulture) + " skipped=" + recipeResult.SkippedValues.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
+            if (!recipeResult.Success) { return new RunResult(3, recipeResult.Summary); }
+            return new RunResult(0, recipeResult.Summary);
         }
 
         private void SaveGamePolicy(string processName, string policy)
@@ -14160,6 +17872,134 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             SetAppPolicyFromMessage(message);
         }
 
+        private sealed class GamePresetApplyResult
+        {
+            public bool Success;
+            public int ChangedValues;
+            public int SkippedValues;
+            public string Summary;
+        }
+
+        private static GamePresetApplyResult ApplyGamePresetRecipe(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            string id = (definition == null ? "" : definition.Id ?? "").Trim().ToLowerInvariant();
+            if (id == "eafc26") { return ApplyEaFcPreset(definition, safeOptions, experimentalOptions); }
+            return new GamePresetApplyResult { Success = true, ChangedValues = 0, SkippedValues = 0, Summary = "Preset de jogo salvo: " + (definition == null ? "jogo" : definition.Name) + ". O modo atual do motor foi mantido." };
+        }
+
+        private static GamePresetApplyResult ApplyEaFcPreset(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            List<string> files = FindEaFcSetupIniCandidates();
+            string setupPath = files.Count > 0 ? files[0] : "";
+            if (String.IsNullOrWhiteSpace(setupPath))
+            {
+                return new GamePresetApplyResult { Success = false, ChangedValues = 0, SkippedValues = 0, Summary = "Não encontrei o fcsetup.ini do EA SPORTS FC. Abra o jogo uma vez, confirme que as configurações foram criadas e tente aplicar novamente." };
+            }
+
+            List<string> selected = new List<string>();
+            if (safeOptions != null) { selected.AddRange(safeOptions); }
+            if (experimentalOptions != null) { selected.AddRange(experimentalOptions); }
+            string text = File.ReadAllText(setupPath, Encoding.UTF8);
+            string newline = text.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            List<string> lines = new List<string>(Regex.Split(text, "\r?\n"));
+            while (lines.Count > 0 && lines[lines.Count - 1].Length == 0) { lines.RemoveAt(lines.Count - 1); }
+            Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Match match = Regex.Match(lines[i] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                if (match.Success && !index.ContainsKey(match.Groups[1].Value)) { index[match.Groups[1].Value] = i; }
+            }
+
+            int changed = 0;
+            int skipped = 0;
+            Func<string, bool> selectedHas = delegate(string fragment)
+            {
+                if (selected.Count == 0) { return true; }
+                foreach (string item in selected)
+                {
+                    if ((item ?? "").IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+                }
+                return false;
+            };
+
+            Action<string, string> setValue = delegate(string key, string value)
+            {
+                if (String.IsNullOrWhiteSpace(key)) { return; }
+                int lineIndex;
+                if (!index.TryGetValue(key, out lineIndex)) { skipped++; return; }
+                Match current = Regex.Match(lines[lineIndex] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                string oldValue = current.Success ? current.Groups[2].Value.Trim() : "";
+                if (String.Equals(oldValue, value, StringComparison.OrdinalIgnoreCase)) { return; }
+                lines[lineIndex] = key + " = " + value;
+                changed++;
+            };
+
+            int refresh = 0;
+            int refreshLine;
+            if (index.TryGetValue("REFRESH_RATE", out refreshLine))
+            {
+                Match currentRefresh = Regex.Match(lines[refreshLine] ?? "", @"=\s*(-?\d+)");
+                if (currentRefresh.Success) { Int32.TryParse(currentRefresh.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out refresh); }
+            }
+            string refreshCap = refresh >= 60 && refresh <= 360 ? refresh.ToString(CultureInfo.InvariantCulture) : "";
+
+            if (selectedHas("Stutter guard"))
+            {
+                if (!String.IsNullOrWhiteSpace(refreshCap))
+                {
+                    setValue("MAX_FRAME_RATE", refreshCap);
+                    setValue("TARGET_FRAME_RATE", refreshCap);
+                }
+                else
+                {
+                    skipped += 2;
+                }
+                setValue("DYNAMIC_RESOLUTION", "0");
+                setValue("NIS_AT_FULL_FPS", "1");
+            }
+
+            if (selectedHas("CPU/GPU balance"))
+            {
+                setValue("STRAND_BASED_HAIR", "0");
+                setValue("CROWD_QUALITY", "0");
+                setValue("CLOTH_QUALITY", "0");
+                setValue("MOTION_BLUR", "0");
+                setValue("DYNAMIC_AO_QUALITY", "0");
+                setValue("GRASS_QUALITY", "0");
+            }
+
+            if (selectedHas("Fullscreen") || selectedHas("Hz corretos"))
+            {
+                setValue("FULLSCREEN", "1");
+                setValue("WINDOWED_BORDERLESS", "0");
+                if (!String.IsNullOrWhiteSpace(refreshCap)) { setValue("REFRESH_RATE", refreshCap); }
+            }
+
+            if (changed > 0)
+            {
+                AtomicWriteAllText(setupPath, String.Join(newline, lines.ToArray()) + newline, Encoding.UTF8);
+            }
+
+            string status = changed > 0
+                ? "Preset do EA SPORTS FC aplicado: " + changed.ToString(CultureInfo.InvariantCulture) + " valor(es) atualizados no fcsetup.ini. Reinicie o jogo para garantir que o FC carregue as novas configurações."
+                : "Preset do EA SPORTS FC validado: o fcsetup.ini já estava alinhado com os ajustes selecionados. Reinicie o jogo se ele estava aberto durante a aplicação.";
+            if (skipped > 0) { status += " " + skipped.ToString(CultureInfo.InvariantCulture) + " item(ns) foram ignorados porque a chave não existe neste arquivo."; }
+            return new GamePresetApplyResult { Success = true, ChangedValues = changed, SkippedValues = skipped, Summary = status };
+        }
+
+        private static List<string> FindEaFcSetupIniCandidates()
+        {
+            List<string> files = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
+            {
+                AddExistingFile(files, Path.Combine(local, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fifasetup.ini"));
+            }
+            return files;
+        }
         private static void SaveGamePresetState(GamePresetDefinition definition, bool experimental, List<string> safeOptions, List<string> experimentalOptions, int backupFiles)
         {
             Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -14220,13 +18060,19 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             }
             else if (id == "eafc26")
             {
-                foreach (string folder in new[] { "FC 26", "EA SPORTS FC 26", "FC 25", "EA SPORTS FC 25", "FC 24", "EA SPORTS FC 24" })
+                foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
                 {
-                    string root = Path.Combine(docs, folder);
-                    AddExistingFile(files, Path.Combine(root, "fcsetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "fifasetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "settings.ini"));
-                    AddExistingFile(files, Path.Combine(root, "buttonDataSetup.ini"));
+                    string localRoot = Path.Combine(local, folder);
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup", "fcsetup_default.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "buttonDataSetupV1.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "settings", "overrideAutodetect.lua"));
+
+                    string docsRoot = Path.Combine(docs, folder);
+                    AddExistingFile(files, Path.Combine(docsRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "fifasetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "settings.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "buttonDataSetup.ini"));
                 }
             }
             else if (id == "cs2")
@@ -14604,27 +18450,9 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
 
         private List<string> ReadLastLines(string path, int maxLines)
         {
-            List<string> result = new List<string>();
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    return result;
-                }
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - maxLines);
-                for (int i = start; i < lines.Length; i++)
-                {
-                    if (!String.IsNullOrWhiteSpace(lines[i]))
-                    {
-                        result.Add(lines[i]);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            return result;
+            return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+                ? SmartBackgroundNap.ReadOperationalLogLines(maxLines)
+                : SmartBackgroundNap.ReadTailLines(path, maxLines);
         }
 
         private string FormatActivityLine(string line)
@@ -14679,7 +18507,7 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
                 {
                     return rows;
                 }
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json))
                 {
                     return rows;
@@ -15747,28 +19575,9 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
 
         private List<string> ReadLastLines(string path, int maxLines)
         {
-            List<string> result = new List<string>();
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    return result;
-                }
-
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - maxLines);
-                for (int i = start; i < lines.Length; i++)
-                {
-                    if (!String.IsNullOrWhiteSpace(lines[i]))
-                    {
-                        result.Add(lines[i]);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            return result;
+            return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+                ? SmartBackgroundNap.ReadOperationalLogLines(maxLines)
+                : SmartBackgroundNap.ReadTailLines(path, maxLines);
         }
 
         private string FormatActivityLine(string line)
@@ -15831,7 +19640,7 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
                     return rows;
                 }
 
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json))
                 {
                     return rows;
@@ -16467,16 +20276,23 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             string gameId = GetMapString(message, "gameId");
             GamePresetDefinition definition = GetGamePresetDefinitions().Find(delegate(GamePresetDefinition item) { return String.Equals(item.Id, gameId, StringComparison.OrdinalIgnoreCase); });
             if (definition == null) { return new RunResult(1, "Preset de jogo desconhecido."); }
+            string installPath = FindGameInstallPath(definition);
+            if (String.IsNullOrWhiteSpace(installPath))
+            {
+                return new RunResult(2, "Localize a pasta de " + definition.Name + " antes de aplicar o preset. Assim o Smart Nap só altera arquivos do jogo correto.");
+            }
 
             List<string> selectedSafeOptions = GetMapStringList(message, "safeOptions");
             List<string> selectedExperimentalOptions = GetMapStringList(message, "experimentalOptions");
             if (selectedSafeOptions.Count == 0) { selectedSafeOptions = new List<string>(definition.SafeOptions ?? new string[0]); }
             bool experimental = selectedExperimentalOptions.Count > 0 || GetBool(message, "experimental");
             int backupFiles = EnsureGamePresetFileBackups(definition);
+            GamePresetApplyResult recipeResult = ApplyGamePresetRecipe(definition, selectedSafeOptions, selectedExperimentalOptions);
 
             SaveGamePresetState(definition, experimental, selectedSafeOptions, selectedExperimentalOptions, backupFiles);
-            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
-            return new RunResult(0, "Preset de jogo salvo: " + definition.Name + ". O modo atual do motor foi mantido.");
+            AppendOperationalLog("action=game-preset game=" + definition.ShortName.Replace(' ', '_') + " safe=" + selectedSafeOptions.Count.ToString(CultureInfo.InvariantCulture) + " experimental=" + selectedExperimentalOptions.Count.ToString(CultureInfo.InvariantCulture) + " backups=" + backupFiles.ToString(CultureInfo.InvariantCulture) + " changes=" + recipeResult.ChangedValues.ToString(CultureInfo.InvariantCulture) + " skipped=" + recipeResult.SkippedValues.ToString(CultureInfo.InvariantCulture) + " session=unchanged");
+            if (!recipeResult.Success) { return new RunResult(3, recipeResult.Summary); }
+            return new RunResult(0, recipeResult.Summary);
         }
 
         private void SaveGamePolicy(string processName, string policy)
@@ -16489,6 +20305,134 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             SetAppPolicyFromMessage(message);
         }
 
+        private sealed class GamePresetApplyResult
+        {
+            public bool Success;
+            public int ChangedValues;
+            public int SkippedValues;
+            public string Summary;
+        }
+
+        private static GamePresetApplyResult ApplyGamePresetRecipe(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            string id = (definition == null ? "" : definition.Id ?? "").Trim().ToLowerInvariant();
+            if (id == "eafc26") { return ApplyEaFcPreset(definition, safeOptions, experimentalOptions); }
+            return new GamePresetApplyResult { Success = true, ChangedValues = 0, SkippedValues = 0, Summary = "Preset de jogo salvo: " + (definition == null ? "jogo" : definition.Name) + ". O modo atual do motor foi mantido." };
+        }
+
+        private static GamePresetApplyResult ApplyEaFcPreset(GamePresetDefinition definition, List<string> safeOptions, List<string> experimentalOptions)
+        {
+            List<string> files = FindEaFcSetupIniCandidates();
+            string setupPath = files.Count > 0 ? files[0] : "";
+            if (String.IsNullOrWhiteSpace(setupPath))
+            {
+                return new GamePresetApplyResult { Success = false, ChangedValues = 0, SkippedValues = 0, Summary = "Não encontrei o fcsetup.ini do EA SPORTS FC. Abra o jogo uma vez, confirme que as configurações foram criadas e tente aplicar novamente." };
+            }
+
+            List<string> selected = new List<string>();
+            if (safeOptions != null) { selected.AddRange(safeOptions); }
+            if (experimentalOptions != null) { selected.AddRange(experimentalOptions); }
+            string text = File.ReadAllText(setupPath, Encoding.UTF8);
+            string newline = text.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            List<string> lines = new List<string>(Regex.Split(text, "\r?\n"));
+            while (lines.Count > 0 && lines[lines.Count - 1].Length == 0) { lines.RemoveAt(lines.Count - 1); }
+            Dictionary<string, int> index = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                Match match = Regex.Match(lines[i] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                if (match.Success && !index.ContainsKey(match.Groups[1].Value)) { index[match.Groups[1].Value] = i; }
+            }
+
+            int changed = 0;
+            int skipped = 0;
+            Func<string, bool> selectedHas = delegate(string fragment)
+            {
+                if (selected.Count == 0) { return true; }
+                foreach (string item in selected)
+                {
+                    if ((item ?? "").IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0) { return true; }
+                }
+                return false;
+            };
+
+            Action<string, string> setValue = delegate(string key, string value)
+            {
+                if (String.IsNullOrWhiteSpace(key)) { return; }
+                int lineIndex;
+                if (!index.TryGetValue(key, out lineIndex)) { skipped++; return; }
+                Match current = Regex.Match(lines[lineIndex] ?? "", @"^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$", RegexOptions.IgnoreCase);
+                string oldValue = current.Success ? current.Groups[2].Value.Trim() : "";
+                if (String.Equals(oldValue, value, StringComparison.OrdinalIgnoreCase)) { return; }
+                lines[lineIndex] = key + " = " + value;
+                changed++;
+            };
+
+            int refresh = 0;
+            int refreshLine;
+            if (index.TryGetValue("REFRESH_RATE", out refreshLine))
+            {
+                Match currentRefresh = Regex.Match(lines[refreshLine] ?? "", @"=\s*(-?\d+)");
+                if (currentRefresh.Success) { Int32.TryParse(currentRefresh.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out refresh); }
+            }
+            string refreshCap = refresh >= 60 && refresh <= 360 ? refresh.ToString(CultureInfo.InvariantCulture) : "";
+
+            if (selectedHas("Stutter guard"))
+            {
+                if (!String.IsNullOrWhiteSpace(refreshCap))
+                {
+                    setValue("MAX_FRAME_RATE", refreshCap);
+                    setValue("TARGET_FRAME_RATE", refreshCap);
+                }
+                else
+                {
+                    skipped += 2;
+                }
+                setValue("DYNAMIC_RESOLUTION", "0");
+                setValue("NIS_AT_FULL_FPS", "1");
+            }
+
+            if (selectedHas("CPU/GPU balance"))
+            {
+                setValue("STRAND_BASED_HAIR", "0");
+                setValue("CROWD_QUALITY", "0");
+                setValue("CLOTH_QUALITY", "0");
+                setValue("MOTION_BLUR", "0");
+                setValue("DYNAMIC_AO_QUALITY", "0");
+                setValue("GRASS_QUALITY", "0");
+            }
+
+            if (selectedHas("Fullscreen") || selectedHas("Hz corretos"))
+            {
+                setValue("FULLSCREEN", "1");
+                setValue("WINDOWED_BORDERLESS", "0");
+                if (!String.IsNullOrWhiteSpace(refreshCap)) { setValue("REFRESH_RATE", refreshCap); }
+            }
+
+            if (changed > 0)
+            {
+                AtomicWriteAllText(setupPath, String.Join(newline, lines.ToArray()) + newline, Encoding.UTF8);
+            }
+
+            string status = changed > 0
+                ? "Preset do EA SPORTS FC aplicado: " + changed.ToString(CultureInfo.InvariantCulture) + " valor(es) atualizados no fcsetup.ini. Reinicie o jogo para garantir que o FC carregue as novas configurações."
+                : "Preset do EA SPORTS FC validado: o fcsetup.ini já estava alinhado com os ajustes selecionados. Reinicie o jogo se ele estava aberto durante a aplicação.";
+            if (skipped > 0) { status += " " + skipped.ToString(CultureInfo.InvariantCulture) + " item(ns) foram ignorados porque a chave não existe neste arquivo."; }
+            return new GamePresetApplyResult { Success = true, ChangedValues = changed, SkippedValues = skipped, Summary = status };
+        }
+
+        private static List<string> FindEaFcSetupIniCandidates()
+        {
+            List<string> files = new List<string>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
+            {
+                AddExistingFile(files, Path.Combine(local, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fcsetup.ini"));
+                AddExistingFile(files, Path.Combine(docs, folder, "fifasetup.ini"));
+            }
+            return files;
+        }
         private static void SaveGamePresetState(GamePresetDefinition definition, bool experimental, List<string> safeOptions, List<string> experimentalOptions, int backupFiles)
         {
             Dictionary<string, object> root = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -16549,13 +20493,19 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
             }
             else if (id == "eafc26")
             {
-                foreach (string folder in new[] { "FC 26", "EA SPORTS FC 26", "FC 25", "EA SPORTS FC 25", "FC 24", "EA SPORTS FC 24" })
+                foreach (string folder in new[] { "EA SPORTS FC 26", "FC 26", "EA SPORTS FC 25", "FC 25", "EA SPORTS FC 24", "FC 24" })
                 {
-                    string root = Path.Combine(docs, folder);
-                    AddExistingFile(files, Path.Combine(root, "fcsetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "fifasetup.ini"));
-                    AddExistingFile(files, Path.Combine(root, "settings.ini"));
-                    AddExistingFile(files, Path.Combine(root, "buttonDataSetup.ini"));
+                    string localRoot = Path.Combine(local, folder);
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "fcsetup", "fcsetup_default.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "buttonDataSetupV1.ini"));
+                    AddExistingFile(files, Path.Combine(localRoot, "settings", "overrideAutodetect.lua"));
+
+                    string docsRoot = Path.Combine(docs, folder);
+                    AddExistingFile(files, Path.Combine(docsRoot, "fcsetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "fifasetup.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "settings.ini"));
+                    AddExistingFile(files, Path.Combine(docsRoot, "buttonDataSetup.ini"));
                 }
             }
             else if (id == "cs2")
@@ -18028,8 +21978,3 @@ window.addEventListener('DOMContentLoaded',()=>send('ready'));
         }
     }
 }
-
-
-
-
-

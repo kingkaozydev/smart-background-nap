@@ -1,0 +1,74 @@
+.root {
+  min-width: 0;
+  width: min(430px, 100%);
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--material-border);
+  border-radius: var(--radius-lg);
+  background: var(--material-popover-bg);
+  box-shadow: var(--shadow-medium);
+  backdrop-filter: blur(24px) saturate(150%);
+}
+
+.root[data-compact="true"] {
+  width: 100%;
+  box-shadow: none;
+}
+
+.icon {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+}
+
+.icon svg { animation: activity-spin 820ms linear infinite; }
+
+.copy {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.copy strong {
+  color: var(--text-primary);
+  font-size: var(--font-body);
+  line-height: var(--line-title);
+}
+
+.copy > span {
+  color: var(--text-secondary);
+  font-size: var(--font-caption);
+  font-weight: 650;
+  line-height: var(--line-body);
+}
+
+.track {
+  grid-column: 1 / -1;
+  position: relative;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--loading-track);
+}
+
+.track > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, transparent, var(--accent-primary), var(--loading-highlight), transparent);
+  animation: activity-travel 1.15s var(--ease-enter) infinite;
+}
+
+@keyframes activity-spin { to { transform: rotate(360deg); } }
+@keyframes activity-travel {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(365%); }
+}

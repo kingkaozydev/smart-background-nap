@@ -1,0 +1,28 @@
+.metric {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.label {
+  color: var(--text-tertiary);
+  font-size: var(--font-caption);
+  font-weight: 800;
+  line-height: var(--line-caption);
+}
+
+.value {
+  color: var(--text-primary);
+  font-size: var(--font-title-small);
+  font-weight: 850;
+  font-variant-numeric: tabular-nums;
+  line-height: var(--line-title);
+  overflow-wrap: break-word;
+}
+
+.hint {
+  color: var(--text-secondary);
+  font-size: var(--font-caption);
+  font-weight: 700;
+  line-height: var(--line-caption);
+}

@@ -1,0 +1,33 @@
+.smart-nap-startup-error {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: var(--space-6);
+  background: var(--color-canvas);
+  color: var(--text-primary);
+  font-family: inherit;
+}
+
+.smart-nap-startup-error__panel {
+  width: min(100%, 520px);
+  padding: var(--space-6);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-large);
+}
+
+.smart-nap-startup-error__title {
+  margin: 0 0 var(--space-2);
+  color: var(--text-primary);
+  font-size: var(--font-title-large);
+  line-height: var(--line-title);
+}
+
+.smart-nap-startup-error__message {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-body);
+  line-height: var(--line-body);
+  overflow-wrap: anywhere;
+}
