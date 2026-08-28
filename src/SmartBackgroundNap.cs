@@ -34,7 +34,7 @@ using Microsoft.Web.WebView2.Wpf;
 internal static partial class SmartBackgroundNap
 {
     private const string AppName = "Smart Background Nap";
-    private const string AppVersion = "0.12.0";
+    private const string AppVersion = "0.12.2";
     private const string CreatorLine = "Criado por KaozyKing | GitHub: kingkaozydev";
     private const string AutoTaskName = "SmartBackgroundNap";
     private const string TrayTaskName = "SmartBackgroundNapTray";
@@ -75,8 +75,17 @@ internal static partial class SmartBackgroundNap
     private const int EnergyIdleDefaultMinutes = 20;
     private const int EnergyIdleMinMinutes = 5;
     private const int EnergyIdleMaxMinutes = 240;
+    private const int AtomicWriteRetryCount = 8;
+    private const int AtomicWriteRetryDelayMilliseconds = 40;
+    private const int AtomicWriteLockTimeoutMilliseconds = 5000;
+    private const long OperationalLogMaxBytes = 8L * 1024L * 1024L;
+    private const int OperationalLogArchiveCount = 3;
+    private const int LogTailMaxBytes = 1024 * 1024;
 
     private static readonly object powerPlanCacheLock = new object();
+    private static readonly object atomicCleanupLock = new object();
+    private static readonly HashSet<string> atomicCleanupTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly Encoding utf8NoBom = new UTF8Encoding(false);
     private static readonly Lazy<Dictionary<string, byte[]>> modernFrontendResources = new Lazy<Dictionary<string, byte[]>>(LoadModernFrontendResources, true);
     private static PowerPlanSnapshot cachedPowerPlan;
     private static DateTime cachedPowerPlanAtUtc = DateTime.MinValue;
@@ -507,19 +516,21 @@ internal static partial class SmartBackgroundNap
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "SmartBackgroundNap");
             Directory.CreateDirectory(dir);
-            File.WriteAllText(
+            AtomicWriteAllText(
                 Path.Combine(dir, "crash.log"),
                 DateTime.Now.ToString("s") + Environment.NewLine + ex.ToString(),
-                Encoding.UTF8);
+                Encoding.UTF8,
+                false);
         }
         catch
         {
             try
             {
-                File.WriteAllText(
+                AtomicWriteAllText(
                     Path.Combine(Path.GetTempPath(), "SmartBackgroundNap-crash.log"),
                     DateTime.Now.ToString("s") + Environment.NewLine + ex.ToString(),
-                    Encoding.UTF8);
+                    Encoding.UTF8,
+                    false);
             }
             catch
             {
@@ -1735,7 +1746,7 @@ internal static partial class SmartBackgroundNap
         try
         {
             if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return false; }
-            string json = File.ReadAllText(path, Encoding.UTF8);
+            string json = ReadAllTextShared(path, Encoding.UTF8);
             if (String.IsNullOrWhiteSpace(json)) { return false; }
             map = JsonCompat.DeserializeObject(json);
             return map != null;
@@ -1764,6 +1775,11 @@ internal static partial class SmartBackgroundNap
 
     private static void AtomicWriteAllText(string path, string content, Encoding encoding)
     {
+        AtomicWriteAllText(path, content, encoding, true);
+    }
+
+    private static void AtomicWriteAllText(string path, string content, Encoding encoding, bool keepLastGood)
+    {
         if (String.IsNullOrWhiteSpace(path)) { return; }
         string dir = Path.GetDirectoryName(path);
         if (!String.IsNullOrWhiteSpace(dir)) { Directory.CreateDirectory(dir); }
@@ -1771,39 +1787,161 @@ internal static partial class SmartBackgroundNap
         string tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
         string replaceBackup = path + ".replace-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
         string lastGood = path + ".lastgood";
-        bool moved = false;
 
         try
         {
-            DurableWriteAllText(tempPath, content ?? String.Empty, encoding ?? Encoding.UTF8);
-            if (File.Exists(path))
+            using (FileStream writeLock = AcquireExclusiveFileLock(path, AtomicWriteLockTimeoutMilliseconds))
             {
-                try
-                {
-                    File.Replace(tempPath, path, replaceBackup, true);
-                    moved = true;
-                }
-                catch
-                {
-                    File.Copy(tempPath, path, true);
-                    moved = true;
-                }
-            }
-            else
-            {
-                File.Move(tempPath, path);
-                moved = true;
-            }
+                CleanupStaleAtomicArtifacts(path);
+                DurableWriteAllText(tempPath, content ?? String.Empty, encoding ?? Encoding.UTF8);
+                ReplacePreparedFile(tempPath, path, replaceBackup);
 
-            if (moved && File.Exists(path))
-            {
-                try { DurableCopyFile(path, lastGood); } catch { }
+                if (keepLastGood && File.Exists(path))
+                {
+                    try { WriteAtomicLastGood(path, lastGood); } catch { }
+                }
+                else if (!keepLastGood)
+                {
+                    try { if (File.Exists(lastGood)) { File.Delete(lastGood); } } catch { }
+                }
             }
         }
         finally
         {
-            try { if (!moved && File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
+            try { if (File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
             try { if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); } } catch { }
+        }
+    }
+
+    private static string ReadAllTextShared(string path, Encoding encoding)
+    {
+        Encoding readerEncoding = encoding ?? Encoding.UTF8;
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (StreamReader reader = new StreamReader(stream, readerEncoding, true))
+        {
+            return reader.ReadToEnd();
+        }
+    }
+
+    private static FileStream AcquireExclusiveFileLock(string targetPath, int timeoutMilliseconds)
+    {
+        string lockPath = targetPath + ".lock";
+        string directory = Path.GetDirectoryName(lockPath);
+        if (!String.IsNullOrWhiteSpace(directory)) { Directory.CreateDirectory(directory); }
+
+        Stopwatch timer = Stopwatch.StartNew();
+        Exception lastError = null;
+        do
+        {
+            try
+            {
+                return new FileStream(
+                    lockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    1,
+                    FileOptions.DeleteOnClose);
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+
+            Thread.Sleep(AtomicWriteRetryDelayMilliseconds);
+        }
+        while (timer.ElapsedMilliseconds < Math.Max(1, timeoutMilliseconds));
+
+        throw new IOException("Timed out waiting for the Smart Nap file lock: " + targetPath, lastError);
+    }
+
+    private static void ReplacePreparedFile(string preparedPath, string targetPath, string replaceBackup)
+    {
+        Exception lastError = null;
+        for (int attempt = 0; attempt < AtomicWriteRetryCount; attempt++)
+        {
+            try
+            {
+                if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); }
+                if (File.Exists(targetPath))
+                {
+                    File.Replace(preparedPath, targetPath, replaceBackup, true);
+                }
+                else
+                {
+                    File.Move(preparedPath, targetPath);
+                }
+                return;
+            }
+            catch (IOException ex)
+            {
+                lastError = ex;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                lastError = ex;
+            }
+
+            if (!File.Exists(preparedPath) && File.Exists(targetPath)) { return; }
+            Thread.Sleep(AtomicWriteRetryDelayMilliseconds * (attempt + 1));
+        }
+
+        throw new IOException("Could not atomically replace Smart Nap state: " + targetPath, lastError);
+    }
+
+    private static void WriteAtomicLastGood(string sourcePath, string lastGoodPath)
+    {
+        string tempPath = lastGoodPath + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        string replaceBackup = lastGoodPath + ".replace-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        try
+        {
+            DurableCopyFile(sourcePath, tempPath);
+            ReplacePreparedFile(tempPath, lastGoodPath, replaceBackup);
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
+            try { if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); } } catch { }
+        }
+    }
+
+    private static void CleanupStaleAtomicArtifacts(string targetPath)
+    {
+        string normalized;
+        try { normalized = Path.GetFullPath(targetPath); }
+        catch { normalized = targetPath; }
+
+        lock (atomicCleanupLock)
+        {
+            if (!atomicCleanupTargets.Add(normalized)) { return; }
+        }
+
+        try
+        {
+            string directory = Path.GetDirectoryName(normalized);
+            string fileName = Path.GetFileName(normalized);
+            if (String.IsNullOrWhiteSpace(directory) || String.IsNullOrWhiteSpace(fileName) || !Directory.Exists(directory)) { return; }
+            DateTime cutoff = DateTime.UtcNow.AddMinutes(-30);
+            foreach (string pattern in new[] { fileName + ".tmp-*", fileName + ".replace-*", fileName + ".lastgood.tmp-*", fileName + ".lastgood.replace-*" })
+            {
+                foreach (string artifact in Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(artifact) < cutoff) { File.Delete(artifact); }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -1826,6 +1964,35 @@ internal static partial class SmartBackgroundNap
         }
     }
 
+    private static void AtomicWriteAllBytes(string path, byte[] content)
+    {
+        if (String.IsNullOrWhiteSpace(path)) { return; }
+        string dir = Path.GetDirectoryName(path);
+        if (!String.IsNullOrWhiteSpace(dir)) { Directory.CreateDirectory(dir); }
+
+        string tempPath = path + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        string replaceBackup = path + ".replace-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        try
+        {
+            using (FileStream writeLock = AcquireExclusiveFileLock(path, AtomicWriteLockTimeoutMilliseconds))
+            {
+                CleanupStaleAtomicArtifacts(path);
+                byte[] payload = content ?? new byte[0];
+                using (FileStream stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.Read, 65536, FileOptions.WriteThrough))
+                {
+                    if (payload.Length > 0) { stream.Write(payload, 0, payload.Length); }
+                    stream.Flush(true);
+                }
+                ReplacePreparedFile(tempPath, path, replaceBackup);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tempPath)) { File.Delete(tempPath); } } catch { }
+            try { if (File.Exists(replaceBackup)) { File.Delete(replaceBackup); } } catch { }
+        }
+    }
+
     private static void DurableCopyFile(string sourcePath, string targetPath)
     {
         string dir = Path.GetDirectoryName(targetPath);
@@ -1841,6 +2008,11 @@ internal static partial class SmartBackgroundNap
     private static void AtomicWriteJsonMap(string path, IDictionary<string, object> map)
     {
         AtomicWriteAllText(path, JsonCompat.SerializeObject(map ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)), Encoding.UTF8);
+    }
+
+    private static void AtomicWriteTransientJsonMap(string path, IDictionary<string, object> map)
+    {
+        AtomicWriteAllText(path, JsonCompat.SerializeObject(map ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)), Encoding.UTF8, false);
     }
 
     private static IDictionary<string, object> LoadUiSettings()
@@ -2192,7 +2364,7 @@ internal static partial class SmartBackgroundNap
             settings["AdminSetupSource"] = source ?? "setup";
             SaveUiSettings(settings);
             SaveLocalAutoEngine(false);
-            RemoveStartupRegistry();
+            if (IsTaskInstalled(TrayTaskName)) { RemoveStartupRegistry(); }
             AppendOperationalLog("action=admin-setup status=completed source=" + SanitizeLogToken(source));
         }
         catch (Exception ex)
@@ -2298,7 +2470,7 @@ internal static partial class SmartBackgroundNap
         try
         {
             IDictionary<string, object> defaults = JsonCompat.DeserializeObject(defaultJson);
-            IDictionary<string, object> current = JsonCompat.DeserializeObject(File.ReadAllText(targetPath, Encoding.UTF8));
+            IDictionary<string, object> current = JsonCompat.DeserializeObject(ReadAllTextShared(targetPath, Encoding.UTF8));
             if (current == null || defaults == null)
             {
                 return;
@@ -2447,8 +2619,10 @@ internal static partial class SmartBackgroundNap
             if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return; }
             string dir = Path.GetDirectoryName(path);
             string name = Path.GetFileNameWithoutExtension(path);
-            string backup = Path.Combine(String.IsNullOrWhiteSpace(dir) ? appRoot : dir, name + ".broken-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
-            File.Copy(path, backup, true);
+            string backup = Path.Combine(
+                String.IsNullOrWhiteSpace(dir) ? appRoot : dir,
+                name + ".broken-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-" + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) + ".json");
+            DurableCopyFile(path, backup);
         }
         catch
         {
@@ -2560,7 +2734,7 @@ internal static partial class SmartBackgroundNap
                         if (same) { return; }
                     }
                 }
-                File.WriteAllBytes(targetPath, bytes);
+                AtomicWriteAllBytes(targetPath, bytes);
             }
         }
     }
@@ -3088,13 +3262,103 @@ internal static partial class SmartBackgroundNap
 
     private static void AppendOperationalLog(string text)
     {
+        AppendOperationalLogRaw(DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " " + (text ?? String.Empty));
+    }
+
+    private static void AppendOperationalLogRaw(string line)
+    {
         try
         {
             Directory.CreateDirectory(outputsPath);
-            File.AppendAllText(logPath, DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " " + text + Environment.NewLine, Encoding.UTF8);
+            using (FileStream writeLock = AcquireExclusiveFileLock(logPath, 2500))
+            {
+                RotateOperationalLogUnderLock();
+                byte[] payload = utf8NoBom.GetBytes((line ?? String.Empty).TrimEnd('\r', '\n') + Environment.NewLine);
+                using (FileStream stream = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    stream.Write(payload, 0, payload.Length);
+                    stream.Flush();
+                }
+            }
         }
         catch
         {
+        }
+    }
+
+    private static void RotateOperationalLogUnderLock()
+    {
+        try
+        {
+            if (String.IsNullOrWhiteSpace(logPath) || !File.Exists(logPath)) { return; }
+            for (int archive = 1; archive <= OperationalLogArchiveCount; archive++)
+            {
+                CapOperationalLogFileUnderLock(logPath + "." + archive.ToString(CultureInfo.InvariantCulture));
+            }
+            if (new FileInfo(logPath).Length < OperationalLogMaxBytes) { return; }
+
+            for (int index = OperationalLogArchiveCount; index >= 1; index--)
+            {
+                string source = index == 1 ? logPath : logPath + "." + (index - 1).ToString(CultureInfo.InvariantCulture);
+                string destination = logPath + "." + index.ToString(CultureInfo.InvariantCulture);
+                if (File.Exists(destination)) { File.Delete(destination); }
+                if (File.Exists(source)) { File.Move(source, destination); }
+            }
+            CapOperationalLogFileUnderLock(logPath + ".1");
+        }
+        catch
+        {
+        }
+    }
+
+    private static void CapOperationalLogFileUnderLock(string path)
+    {
+        try
+        {
+            if (String.IsNullOrWhiteSpace(path) || !File.Exists(path)) { return; }
+            FileInfo info = new FileInfo(path);
+            if (info.Length <= OperationalLogMaxBytes) { return; }
+
+            byte[] tail = ReadFileTailBytes(path, OperationalLogMaxBytes);
+            if (tail.Length > 0) { AtomicWriteAllBytes(path, tail); }
+        }
+        catch
+        {
+        }
+    }
+
+    private static byte[] ReadFileTailBytes(string path, long maxBytes)
+    {
+        if (String.IsNullOrWhiteSpace(path) || maxBytes <= 0 || !File.Exists(path)) { return new byte[0]; }
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            int requested = (int)Math.Min(stream.Length, Math.Min(maxBytes, Int32.MaxValue));
+            if (requested <= 0) { return new byte[0]; }
+
+            long offset = Math.Max(0L, stream.Length - requested);
+            stream.Seek(offset, SeekOrigin.Begin);
+            byte[] buffer = new byte[requested];
+            int read = 0;
+            while (read < buffer.Length)
+            {
+                int chunk = stream.Read(buffer, read, buffer.Length - read);
+                if (chunk <= 0) { break; }
+                read += chunk;
+            }
+
+            int start = 0;
+            if (offset > 0)
+            {
+                while (start < read && buffer[start] != (byte)'\n') { start++; }
+                if (start < read) { start++; }
+                else { start = 0; }
+            }
+
+            int count = Math.Max(0, read - start);
+            if (start == 0 && count == buffer.Length) { return buffer; }
+            byte[] result = new byte[count];
+            if (count > 0) { Buffer.BlockCopy(buffer, start, result, 0, count); }
+            return result;
         }
     }
 
@@ -3190,7 +3454,7 @@ internal static partial class SmartBackgroundNap
         if (ArePrimaryScheduledTasksInstalled() && IsCoreServiceInstalled() && IsCoreServiceRunning())
         {
             SaveLocalAutoEngine(false);
-            RemoveStartupRegistry();
+            if (IsTaskInstalled(TrayTaskName)) { RemoveStartupRegistry(); }
             return new RunResult(0, "Elevated task base is ready.");
         }
         if (IsCurrentProcessElevated())
@@ -5777,7 +6041,7 @@ internal static partial class SmartBackgroundNap
         try
         {
             Directory.CreateDirectory(outputsPath);
-            AtomicWriteJsonMap(sessionAgentStatePath, observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
+            AtomicWriteTransientJsonMap(sessionAgentStatePath, observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase));
         }
         catch (Exception ex)
         {
@@ -5796,8 +6060,8 @@ internal static partial class SmartBackgroundNap
         try
         {
             if (!File.Exists(sessionAgentStatePath)) { return snapshot; }
-            IDictionary<string, object> root = LoadJsonMapWithRecovery(sessionAgentStatePath);
-            if (root == null || root.Count == 0) { return snapshot; }
+            IDictionary<string, object> root;
+            if (!TryReadJsonMapStrict(sessionAgentStatePath, out root) || root == null || root.Count == 0) { return snapshot; }
             IDictionary<string, object> foreground = ReadMapObject(root, "Foreground");
             snapshot.Available = true;
             snapshot.ProtocolVersion = ReadMapInt(root, "ProtocolVersion");
@@ -5897,6 +6161,60 @@ internal static partial class SmartBackgroundNap
         payload["LikelyGame"] = agent.ForegroundIsGame;
         payload["StreamingProcess"] = agent.ForegroundIsStreaming;
         payload["Protected"] = agent.ForegroundIsProtected;
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildSessionAgentPayloadFromObservation(IDictionary<string, object> observation)
+    {
+        IDictionary<string, object> root = observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Available"] = true;
+        payload["ProtocolVersion"] = Math.Max(CoreProtocolVersion, ReadMapInt(root, "ProtocolVersion"));
+        payload["AgentVersion"] = ReadMapString(root, "AgentVersion");
+        payload["State"] = ReadMapString(root, "State");
+        payload["Health"] = ReadMapString(root, "Health");
+        payload["Source"] = ReadMapString(root, "Source");
+        payload["SessionId"] = ReadMapInt(root, "SessionId");
+        payload["UserSid"] = ReadMapString(root, "UserSid");
+        payload["UserName"] = ReadMapString(root, "UserName");
+        payload["UpdatedAt"] = ReadMapString(root, "UpdatedAt");
+        payload["StateAgeSeconds"] = GetIsoAgeSeconds(ReadMapString(root, "UpdatedAt"));
+        payload["CorePublishedAt"] = ReadMapString(root, "CorePublishedAt");
+        payload["CorePublishStatus"] = ReadMapString(root, "CorePublishStatus");
+        payload["LastError"] = ReadMapString(root, "LastError");
+        payload["StatePath"] = sessionAgentStatePath;
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildSessionContextPayloadFromObservation(IDictionary<string, object> observation)
+    {
+        IDictionary<string, object> root = observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["Context"] = ReadMapString(root, "Context");
+        payload["Confidence"] = ReadMapInt(root, "Confidence");
+        payload["Evidence"] = ReadMapStringList(root, "Evidence");
+        payload["IdleSeconds"] = ReadMapInt(root, "IdleSeconds");
+        payload["StreamingObserved"] = ReadMapBool(root, "StreamingObserved");
+        payload["StreamingProcessCount"] = ReadMapInt(root, "StreamingProcessCount");
+        payload["UpdatedAt"] = ReadMapString(root, "UpdatedAt");
+        payload["StateAgeSeconds"] = GetIsoAgeSeconds(ReadMapString(root, "UpdatedAt"));
+        return payload;
+    }
+
+    private static IDictionary<string, object> BuildSessionForegroundPayloadFromObservation(IDictionary<string, object> observation)
+    {
+        IDictionary<string, object> root = observation ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        IDictionary<string, object> foreground = ReadMapObject(root, "Foreground");
+        IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        payload["ProcessId"] = ReadMapInt(root, "ForegroundPid") > 0 ? ReadMapInt(root, "ForegroundPid") : ReadMapInt(foreground, "ProcessId");
+        payload["ProcessName"] = !String.IsNullOrWhiteSpace(ReadMapString(root, "ForegroundProcessName")) ? ReadMapString(root, "ForegroundProcessName") : ReadMapString(foreground, "ProcessName");
+        payload["ProcessStartTime"] = !String.IsNullOrWhiteSpace(ReadMapString(root, "ForegroundStartTime")) ? ReadMapString(root, "ForegroundStartTime") : ReadMapString(foreground, "ProcessStartTime");
+        payload["Path"] = !String.IsNullOrWhiteSpace(ReadMapString(root, "ForegroundPath")) ? ReadMapString(root, "ForegroundPath") : ReadMapString(foreground, "Path");
+        payload["HasWindow"] = ReadMapBool(root, "ForegroundHasWindow");
+        payload["Fullscreen"] = ReadMapBool(root, "ForegroundFullscreen");
+        payload["LikelyGame"] = ReadMapBool(root, "ForegroundIsGame");
+        payload["StreamingProcess"] = ReadMapBool(root, "ForegroundIsStreaming");
+        payload["Protected"] = ReadMapBool(root, "ForegroundIsProtected");
         return payload;
     }
 
@@ -6061,15 +6379,62 @@ internal static partial class SmartBackgroundNap
 
     private static List<string> ReadCoreLogLines(string path, int maxLines)
     {
+        return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+            ? ReadOperationalLogLines(maxLines)
+            : ReadTailLines(path, maxLines);
+    }
+
+    private static List<string> ReadOperationalLogLines(int maxLines)
+    {
+        int limit = Math.Max(1, maxLines);
+        List<string> result = ReadTailLines(logPath, limit);
+        for (int archive = 1; archive <= OperationalLogArchiveCount && result.Count < limit; archive++)
+        {
+            List<string> older = ReadTailLines(logPath + "." + archive.ToString(CultureInfo.InvariantCulture), limit - result.Count);
+            if (older.Count > 0) { result.InsertRange(0, older); }
+        }
+        if (result.Count > limit) { result.RemoveRange(0, result.Count - limit); }
+        return result;
+    }
+
+    private static List<string> ReadTailLines(string path, int maxLines)
+    {
         List<string> result = new List<string>();
         try
         {
             if (!File.Exists(path)) { return result; }
-            string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-            int start = Math.Max(0, lines.Length - Math.Max(1, maxLines));
-            for (int i = start; i < lines.Length; i++)
+            int limit = Math.Max(1, Math.Min(20000, maxLines));
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
-                if (!String.IsNullOrWhiteSpace(lines[i])) { result.Add(lines[i]); }
+                long bytesToRead = Math.Min(stream.Length, LogTailMaxBytes);
+                if (bytesToRead <= 0) { return result; }
+                long startPosition = stream.Length - bytesToRead;
+                stream.Seek(startPosition, SeekOrigin.Begin);
+                byte[] buffer = new byte[(int)bytesToRead];
+                int totalRead = 0;
+                while (totalRead < buffer.Length)
+                {
+                    int read = stream.Read(buffer, totalRead, buffer.Length - totalRead);
+                    if (read <= 0) { break; }
+                    totalRead += read;
+                }
+
+                int offset = 0;
+                if (startPosition > 0)
+                {
+                    while (offset < totalRead && buffer[offset] != (byte)'\n') { offset++; }
+                    if (offset < totalRead) { offset++; }
+                }
+                while (offset < totalRead && (buffer[offset] & 0xC0) == 0x80) { offset++; }
+                if (offset >= totalRead) { return result; }
+
+                string text = utf8NoBom.GetString(buffer, offset, totalRead - offset).TrimStart('\uFEFF');
+                string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                for (int i = lines.Length - 1; i >= 0 && result.Count < limit; i--)
+                {
+                    if (!String.IsNullOrWhiteSpace(lines[i])) { result.Add(lines[i]); }
+                }
+                result.Reverse();
             }
         }
         catch
@@ -6190,13 +6555,11 @@ internal static partial class SmartBackgroundNap
         accepted["CorePublishStatus"] = "accepted";
         accepted["PipeClientUser"] = clientUser ?? "";
 
-        WriteSessionAgentState(accepted);
-        SessionAgentSnapshot snapshot = LoadSessionAgentSnapshot();
         IDictionary<string, object> payload = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         payload["accepted"] = true;
-        payload["session"] = BuildSessionAgentPayload(snapshot);
-        payload["context"] = BuildSessionContextPayload(snapshot);
-        payload["foreground"] = BuildSessionForegroundPayload(snapshot);
+        payload["session"] = BuildSessionAgentPayloadFromObservation(accepted);
+        payload["context"] = BuildSessionContextPayloadFromObservation(accepted);
+        payload["foreground"] = BuildSessionForegroundPayloadFromObservation(accepted);
         return payload;
     }
 
@@ -6649,10 +7012,8 @@ internal static partial class SmartBackgroundNap
         try
         {
             if (!File.Exists(coreServiceStatePath)) { return snapshot; }
-            string json = File.ReadAllText(coreServiceStatePath, Encoding.UTF8);
-            if (String.IsNullOrWhiteSpace(json)) { return snapshot; }
-            IDictionary<string, object> root = JsonCompat.DeserializeObject(json);
-            if (root == null) { return snapshot; }
+            IDictionary<string, object> root;
+            if (!TryReadJsonMapStrict(coreServiceStatePath, out root) || root == null || root.Count == 0) { return snapshot; }
 
             snapshot.Available = true;
             snapshot.Installed = ReadMapBool(root, "Installed");
@@ -6875,7 +7236,7 @@ internal static partial class SmartBackgroundNap
             state["SessionContext"] = BuildSessionContextPayload(sessionAgent);
             state["SessionForeground"] = BuildSessionForegroundPayload(sessionAgent);
             state["UpdatedAt"] = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-            AtomicWriteJsonMap(coreServiceStatePath, state);
+            AtomicWriteTransientJsonMap(coreServiceStatePath, state);
         }
         catch (Exception ex)
         {
@@ -7516,8 +7877,8 @@ internal static partial class SmartBackgroundNap
         try
         {
             if (string.IsNullOrEmpty(logPath) || !File.Exists(logPath)) { return false; }
-            string[] lines = File.ReadAllLines(logPath, Encoding.UTF8);
-            for (int i = lines.Length - 1; i >= 0; i--)
+            List<string> lines = ReadOperationalLogLines(5000);
+            for (int i = lines.Count - 1; i >= 0; i--)
             {
                 if (lines[i].IndexOf("action=learning", StringComparison.OrdinalIgnoreCase) < 0) { continue; }
                 string raw = ExtractLogToken(lines[i], "enabled");
@@ -7825,7 +8186,7 @@ internal static partial class SmartBackgroundNap
         {
             string path = Path.Combine(outputsPath, "background-nap-learning-latest.json");
             if (!File.Exists(path)) { return 0; }
-            IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+            IDictionary<string, object> root = LoadJsonMapWithRecovery(path);
             object items = null;
             System.Collections.IEnumerable enumerable = root != null && root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
             if (enumerable == null || items is string) { return 0; }
@@ -7862,7 +8223,7 @@ internal static partial class SmartBackgroundNap
         {
             string path = Path.Combine(outputsPath, "background-nap-behavior-latest.json");
             if (!File.Exists(path)) { return 0; }
-            IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+            IDictionary<string, object> root = LoadJsonMapWithRecovery(path);
             object items = null;
             System.Collections.IEnumerable enumerable = root != null && root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
             if (enumerable == null || items is string) { return 0; }
@@ -8215,7 +8576,7 @@ internal static partial class SmartBackgroundNap
         report.AppendLine("Security model: " + securityModelPath);
         report.AppendLine("Source: " + GitHubUrl);
 
-        File.WriteAllText(safetyReportPath, report.ToString(), Encoding.UTF8);
+        AtomicWriteAllText(safetyReportPath, report.ToString(), Encoding.UTF8, false);
         return safetyReportPath;
     }
 
@@ -8228,20 +8589,8 @@ internal static partial class SmartBackgroundNap
                 return "No log yet.";
             }
 
-            string last = "";
-            using (FileStream stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (StreamReader reader = new StreamReader(stream))
-            {
-                string line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (!String.IsNullOrWhiteSpace(line))
-                    {
-                        last = line;
-                    }
-                }
-            }
-
+            List<string> lines = ReadOperationalLogLines(1);
+            string last = lines.Count > 0 ? lines[lines.Count - 1] : "";
             return String.IsNullOrWhiteSpace(last) ? "No log yet." : last;
         }
         catch (Exception ex)
@@ -8259,21 +8608,15 @@ internal static partial class SmartBackgroundNap
                 return "No log yet.";
             }
 
-            string last = "";
-            using (FileStream stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (StreamReader reader = new StreamReader(stream))
+            List<string> lines = ReadOperationalLogLines(5000);
+            for (int index = lines.Count - 1; index >= 0; index--)
             {
-                string line;
-                while ((line = reader.ReadLine()) != null)
+                if (lines[index].IndexOf("action=apply", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    if (line.IndexOf("action=apply", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        last = line;
-                    }
+                    return lines[index];
                 }
             }
-
-            return String.IsNullOrWhiteSpace(last) ? "No log yet." : last;
+            return "No log yet.";
         }
         catch (Exception ex)
         {
@@ -8336,7 +8679,7 @@ internal static partial class SmartBackgroundNap
             Directory.CreateDirectory(outputsPath);
             if (!File.Exists(scorePath))
             {
-                File.WriteAllText(scorePath, "{ \"Items\": [] }", Encoding.UTF8);
+                AtomicWriteAllText(scorePath, "{ \"Items\": [] }", Encoding.UTF8);
             }
             OpenExternal(scorePath);
         }
@@ -8804,16 +9147,16 @@ internal static partial class SmartBackgroundNap
         private System.Windows.Forms.Timer trayTelemetryTimer;
         private System.Windows.Forms.Timer energyIdleGuardTimer;
         private System.Windows.Forms.Timer localAutoEngineTimer;
-        private bool localAutoEngineBusy;
+        private int localAutoEngineGate;
         private DateTime lastLocalAutoEngineRunAt = DateTime.MinValue;
         private DateTime lastTrayTelemetryRefreshAt = DateTime.MinValue;
         private string lastTrayTelemetryText = "";
         private int lastForegroundPid;
-        private bool foregroundRestoreBusy;
-        private bool processStartRadarBusy;
+        private int foregroundRestoreGate;
+        private int processStartRadarGate;
         private readonly HashSet<int> processStartRadarSeenPids = new HashSet<int>();
         private DateTime lastForegroundRestoreAt = DateTime.MinValue;
-        private bool reactiveApplyBusy;
+        private int reactiveApplyGate;
         private DateTime lastReactiveApplyAt = DateTime.MinValue;
         private DateTime lastGameRadarSweepAt = DateTime.MinValue;
         private int lastReactiveApplyPid;
@@ -8837,7 +9180,7 @@ internal static partial class SmartBackgroundNap
             notifyIcon.MouseClick += delegate(object sender, MouseEventArgs e)
             {
                 UpdateTrayTelemetryText(true);
-                if (e.Button == MouseButtons.Right) { ShowTrayFlyout(); }
+                if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right) { ShowTrayFlyout(); }
             };
 #else
             trayMenu = BuildMenu();
@@ -10528,69 +10871,77 @@ internal static partial class SmartBackgroundNap
 
         private void CheckProcessStartRadar()
         {
-            if (processStartRadarBusy || (!IsLocalAutoEngineEnabled() && !IsNetworkUdpGuardEnabled())) { return; }
+            if (!IsLocalAutoEngineEnabled() && !IsNetworkUdpGuardEnabled()) { return; }
+            if (Interlocked.CompareExchange(ref processStartRadarGate, 1, 0) != 0) { return; }
 
-            processStartRadarBusy = true;
-            ThreadPool.QueueUserWorkItem(delegate
+            try
             {
-                List<Process> candidates = new List<Process>();
-                try
+                ThreadPool.QueueUserWorkItem(delegate
                 {
-                    HashSet<int> alive = new HashSet<int>();
-                    foreach (Process process in Process.GetProcesses())
+                    List<Process> candidates = new List<Process>();
+                    try
                     {
-                        bool keepForCandidate = false;
-                        try
+                        HashSet<int> alive = new HashSet<int>();
+                        foreach (Process process in Process.GetProcesses())
                         {
-                            alive.Add(process.Id);
-                            if (!processStartRadarSeenPids.Contains(process.Id))
+                            bool keepForCandidate = false;
+                            try
                             {
-                                processStartRadarSeenPids.Add(process.Id);
-                                candidates.Add(process);
-                                keepForCandidate = true;
+                                alive.Add(process.Id);
+                                if (!processStartRadarSeenPids.Contains(process.Id))
+                                {
+                                    processStartRadarSeenPids.Add(process.Id);
+                                    candidates.Add(process);
+                                    keepForCandidate = true;
+                                }
+                            }
+                            catch { }
+                            finally
+                            {
+                                if (!keepForCandidate) { process.Dispose(); }
                             }
                         }
-                        catch { }
-                        finally
+
+                        if (processStartRadarSeenPids.Count > alive.Count + 512)
                         {
-                            if (!keepForCandidate) { process.Dispose(); }
+                            processStartRadarSeenPids.Clear();
+                            foreach (int id in alive) { processStartRadarSeenPids.Add(id); }
+                        }
+
+                        foreach (Process candidate in candidates)
+                        {
+                            try
+                            {
+                                RequestReactiveApplyIfNeeded(candidate.Id);
+                                if (Volatile.Read(ref reactiveApplyGate) != 0) { break; }
+                            }
+                            catch { }
+                        }
+
+                        if (IsNetworkUdpGuardEnabled() && Volatile.Read(ref reactiveApplyGate) == 0)
+                        {
+                            TryRequestRunningGameReactiveApply();
                         }
                     }
-
-                    if (processStartRadarSeenPids.Count > alive.Count + 512)
+                    catch (Exception ex)
                     {
-                        processStartRadarSeenPids.Clear();
-                        foreach (int id in alive) { processStartRadarSeenPids.Add(id); }
+                        WriteCrash(ex);
                     }
-
-                    foreach (Process candidate in candidates)
+                    finally
                     {
-                        try
+                        foreach (Process candidate in candidates)
                         {
-                            RequestReactiveApplyIfNeeded(candidate.Id);
-                            if (reactiveApplyBusy) { break; }
+                            try { candidate.Dispose(); } catch { }
                         }
-                        catch { }
+                        Interlocked.Exchange(ref processStartRadarGate, 0);
                     }
-
-                    if (IsNetworkUdpGuardEnabled() && !reactiveApplyBusy)
-                    {
-                        TryRequestRunningGameReactiveApply();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    WriteCrash(ex);
-                }
-                finally
-                {
-                    foreach (Process candidate in candidates)
-                    {
-                        try { candidate.Dispose(); } catch { }
-                    }
-                    processStartRadarBusy = false;
-                }
-            });
+                });
+            }
+            catch
+            {
+                Interlocked.Exchange(ref processStartRadarGate, 0);
+                throw;
+            }
         }
         private void TryRequestRunningGameReactiveApply()
         {
@@ -10681,38 +11032,46 @@ internal static partial class SmartBackgroundNap
         {
             try
             {
-                if (!IsLocalAutoEngineEnabled() || localAutoEngineBusy) { return; }
+                if (!IsLocalAutoEngineEnabled()) { return; }
                 int intervalMinutes = LoadAutomationIntervalMinutes();
                 if ((DateTime.UtcNow - lastLocalAutoEngineRunAt).TotalMinutes < intervalMinutes) { return; }
+                if (Interlocked.CompareExchange(ref localAutoEngineGate, 1, 0) != 0) { return; }
 
-                localAutoEngineBusy = true;
                 lastLocalAutoEngineRunAt = DateTime.UtcNow;
-                ThreadPool.QueueUserWorkItem(delegate
+                try
                 {
-                    try
+                    ThreadPool.QueueUserWorkItem(delegate
                     {
-                        RunResult result = RunApplyNow();
-                        AppendOperationalLog("action=local-auto status=" + (result.ExitCode == 0 ? "OK" : "FAIL") + " exitCode=" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
-                    }
-                    catch (Exception ex)
-                    {
-                        AppendOperationalLog("action=local-auto status=failed error=" + ex.GetType().Name);
-                    }
-                    finally
-                    {
-                        localAutoEngineBusy = false;
                         try
                         {
-                            if (dispatchForm != null && !dispatchForm.IsDisposed)
+                            RunResult result = RunApplyNow();
+                            AppendOperationalLog("action=local-auto status=" + (result.ExitCode == 0 ? "OK" : "FAIL") + " exitCode=" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
+                        }
+                        catch (Exception ex)
+                        {
+                            AppendOperationalLog("action=local-auto status=failed error=" + ex.GetType().Name);
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref localAutoEngineGate, 0);
+                            try
                             {
-                                dispatchForm.BeginInvoke(new System.Windows.Forms.MethodInvoker(delegate { UpdateTrayTelemetryText(true); }));
+                                if (dispatchForm != null && !dispatchForm.IsDisposed)
+                                {
+                                    dispatchForm.BeginInvoke(new System.Windows.Forms.MethodInvoker(delegate { UpdateTrayTelemetryText(true); }));
+                                }
+                            }
+                            catch
+                            {
                             }
                         }
-                        catch
-                        {
-                        }
-                    }
-                });
+                    });
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref localAutoEngineGate, 0);
+                    throw;
+                }
             }
             catch (Exception ex)
             {
@@ -10786,34 +11145,43 @@ internal static partial class SmartBackgroundNap
 
         private void CheckForegroundWake()
         {
-            if (foregroundRestoreBusy) { return; }
+            if (Volatile.Read(ref foregroundRestoreGate) != 0) { return; }
             int pid = GetForegroundPid();
             if (pid <= 0 || pid == lastForegroundPid) { return; }
 
             lastForegroundPid = pid;
             if ((DateTime.UtcNow - lastForegroundRestoreAt).TotalMilliseconds < 120) { return; }
 
-            foregroundRestoreBusy = true;
+            if (Interlocked.CompareExchange(ref foregroundRestoreGate, 1, 0) != 0) { return; }
             lastForegroundRestoreAt = DateTime.UtcNow;
-            ThreadPool.QueueUserWorkItem(delegate
+            try
             {
-                try
+                ThreadPool.QueueUserWorkItem(delegate
                 {
-                    RunFastForegroundRestore(pid);
-                    RequestReactiveApplyIfNeeded(pid);
-                }
-                finally
-                {
-                    foregroundRestoreBusy = false;
-                }
-            });
+                    try
+                    {
+                        RunFastForegroundRestore(pid);
+                        RequestReactiveApplyIfNeeded(pid);
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref foregroundRestoreGate, 0);
+                    }
+                });
+            }
+            catch
+            {
+                Interlocked.Exchange(ref foregroundRestoreGate, 0);
+                throw;
+            }
         }
 
         private void RequestReactiveApplyIfNeeded(int pid)
         {
+            bool gateAcquired = false;
             try
             {
-                if (pid <= 0 || pid == Process.GetCurrentProcess().Id || reactiveApplyBusy || localAutoEngineBusy) { return; }
+                if (pid <= 0 || pid == Process.GetCurrentProcess().Id || Volatile.Read(ref reactiveApplyGate) != 0 || Volatile.Read(ref localAutoEngineGate) != 0) { return; }
                 if (!IsLocalAutoEngineEnabled() && !IsNetworkUdpGuardEnabled()) { return; }
 
                 string reason;
@@ -10829,7 +11197,8 @@ internal static partial class SmartBackgroundNap
                 if (pid == lastReactiveApplyPid && (now - lastReactiveApplyAt).TotalSeconds < 8.0) { return; }
                 if ((now - lastReactiveApplyAt).TotalSeconds < cooldownSeconds) { return; }
 
-                reactiveApplyBusy = true;
+                if (Interlocked.CompareExchange(ref reactiveApplyGate, 1, 0) != 0) { return; }
+                gateAcquired = true;
                 lastReactiveApplyAt = now;
                 lastReactiveApplyPid = pid;
                 lastReactiveApplyReason = reason;
@@ -10860,14 +11229,14 @@ internal static partial class SmartBackgroundNap
                     }
                     finally
                     {
-                        reactiveApplyBusy = false;
+                        Interlocked.Exchange(ref reactiveApplyGate, 0);
                         RefreshDashboardFromContext();
                     }
                 });
             }
             catch
             {
-                reactiveApplyBusy = false;
+                if (gateAcquired) { Interlocked.Exchange(ref reactiveApplyGate, 0); }
             }
         }
 
@@ -11080,49 +11449,51 @@ internal static partial class SmartBackgroundNap
 
         try
         {
-            Process process = Process.GetProcessById(pid);
-            if (process.SessionId != Process.GetCurrentProcess().SessionId)
+            using (Process process = Process.GetProcessById(pid))
             {
-                return new RunResult(0, "Other session.");
-            }
-            if (IsProtectedForegroundProcess(process.ProcessName))
-            {
-                return new RunResult(0, "Protected foreground.");
-            }
-
-            string priority = "Keep";
-            try
-            {
-                ProcessPriorityClass current = process.PriorityClass;
-                if (current == ProcessPriorityClass.Idle || current == ProcessPriorityClass.BelowNormal)
+                if (process.SessionId != Process.GetCurrentProcess().SessionId)
                 {
-                    process.PriorityClass = ProcessPriorityClass.Normal;
-                    priority = "OK";
+                    return new RunResult(0, "Other session.");
                 }
-            }
-            catch (Exception ex)
-            {
-                priority = "Error:" + ex.GetType().Name;
-            }
+                if (IsProtectedForegroundProcess(process.ProcessName))
+                {
+                    return new RunResult(0, "Protected foreground.");
+                }
 
-            string memory = TrySetMemoryPriority(pid, 5) ? "OK" : "Skip";
-            string io = TrySetIoPriority(pid, 2) ? "OK" : "Skip";
-            string power = TryClearPowerThrottling(pid) ? "OK" : "Skip";
-            int groupWake = TryRestoreForegroundProcessGroup(process);
-            Directory.CreateDirectory(outputsPath);
-            string line = String.Format(
-                CultureInfo.InvariantCulture,
-                "{0} action=foreground-restore mode=fast pid={1} process={2} priority={3} memory={4} io={5} power={6} groupWake={7}",
-                DateTime.Now.ToString("s", CultureInfo.InvariantCulture),
-                pid,
-                process.ProcessName,
-                priority,
-                memory,
-                io,
-                power,
-                groupWake);
-            File.AppendAllText(logPath, line + Environment.NewLine, Encoding.UTF8);
-            return new RunResult(0, line);
+                string priority = "Keep";
+                try
+                {
+                    ProcessPriorityClass current = process.PriorityClass;
+                    if (current == ProcessPriorityClass.Idle || current == ProcessPriorityClass.BelowNormal)
+                    {
+                        process.PriorityClass = ProcessPriorityClass.Normal;
+                        priority = "OK";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    priority = "Error:" + ex.GetType().Name;
+                }
+
+                if (process.HasExited) { return new RunResult(0, "Foreground process exited."); }
+                string memory = TrySetMemoryPriority(pid, 5) ? "OK" : "Skip";
+                string io = TrySetIoPriority(pid, 2) ? "OK" : "Skip";
+                string power = TryClearPowerThrottling(pid) ? "OK" : "Skip";
+                int groupWake = TryRestoreForegroundProcessGroup(process);
+                string line = String.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0} action=foreground-restore mode=fast pid={1} process={2} priority={3} memory={4} io={5} power={6} groupWake={7}",
+                    DateTime.Now.ToString("s", CultureInfo.InvariantCulture),
+                    pid,
+                    process.ProcessName,
+                    priority,
+                    memory,
+                    io,
+                    power,
+                    groupWake);
+                AppendOperationalLogRaw(line);
+                return new RunResult(0, line);
+            }
         }
         catch (Exception ex)
         {
@@ -11141,6 +11512,10 @@ internal static partial class SmartBackgroundNap
         try { currentSession = Process.GetCurrentProcess().SessionId; }
         catch { currentSession = -1; }
 
+        Dictionary<int, int> parentByPid = GetProcessParentIdMapForWake();
+        if (parentByPid.Count == 0) { return 0; }
+        string foregroundPath = TryGetProcessPath(foregroundProcess);
+        int rootPid = FindForegroundProcessTreeRoot(foregroundProcess, parentByPid, foregroundPath);
         int restored = 0;
         Process[] peers;
         try { peers = Process.GetProcessesByName(name); }
@@ -11154,6 +11529,10 @@ internal static partial class SmartBackgroundNap
                 if (peer.Id == foregroundProcess.Id || peer.Id == Process.GetCurrentProcess().Id) { continue; }
                 if (currentSession >= 0 && peer.SessionId != currentSession) { continue; }
                 if (IsProtectedForegroundProcess(peer.ProcessName)) { continue; }
+                if (!IsProcessInWakeTree(peer.Id, rootPid, parentByPid)) { continue; }
+                string peerPath = TryGetProcessPath(peer);
+                if (!String.IsNullOrWhiteSpace(foregroundPath) && !String.IsNullOrWhiteSpace(peerPath) &&
+                    !String.Equals(foregroundPath, peerPath, StringComparison.OrdinalIgnoreCase)) { continue; }
 
                 bool touched = false;
                 try
@@ -11182,6 +11561,79 @@ internal static partial class SmartBackgroundNap
         }
 
         return restored;
+    }
+
+    private static Dictionary<int, int> GetProcessParentIdMapForWake()
+    {
+        Dictionary<int, int> output = new Dictionary<int, int>();
+        try
+        {
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId FROM Win32_Process"))
+            using (ManagementObjectCollection rows = searcher.Get())
+            {
+                foreach (ManagementObject row in rows)
+                {
+                    using (row)
+                    {
+                        int processId = Convert.ToInt32(row["ProcessId"], CultureInfo.InvariantCulture);
+                        int parentId = Convert.ToInt32(row["ParentProcessId"], CultureInfo.InvariantCulture);
+                        if (processId > 0) { output[processId] = parentId; }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            output.Clear();
+        }
+        return output;
+    }
+
+    private static int FindForegroundProcessTreeRoot(Process foregroundProcess, Dictionary<int, int> parentByPid, string foregroundPath)
+    {
+        int rootPid = foregroundProcess == null ? 0 : foregroundProcess.Id;
+        string processName = foregroundProcess == null ? "" : foregroundProcess.ProcessName;
+        int sessionId;
+        try { sessionId = foregroundProcess == null ? -1 : foregroundProcess.SessionId; }
+        catch { sessionId = -1; }
+        HashSet<int> visited = new HashSet<int>();
+        for (int depth = 0; depth < 8 && rootPid > 0 && visited.Add(rootPid); depth++)
+        {
+            int parentPid;
+            if (!parentByPid.TryGetValue(rootPid, out parentPid) || parentPid <= 0) { break; }
+            try
+            {
+                using (Process parent = Process.GetProcessById(parentPid))
+                {
+                    if (sessionId >= 0 && parent.SessionId != sessionId) { break; }
+                    if (!String.Equals(parent.ProcessName, processName, StringComparison.OrdinalIgnoreCase)) { break; }
+                    string parentPath = TryGetProcessPath(parent);
+                    if (!String.IsNullOrWhiteSpace(foregroundPath) && !String.IsNullOrWhiteSpace(parentPath) &&
+                        !String.Equals(foregroundPath, parentPath, StringComparison.OrdinalIgnoreCase)) { break; }
+                    rootPid = parentPid;
+                }
+            }
+            catch
+            {
+                break;
+            }
+        }
+        return rootPid;
+    }
+
+    private static bool IsProcessInWakeTree(int processId, int rootPid, Dictionary<int, int> parentByPid)
+    {
+        if (processId <= 0 || rootPid <= 0 || parentByPid == null) { return false; }
+        int current = processId;
+        HashSet<int> visited = new HashSet<int>();
+        for (int depth = 0; depth < 10 && current > 0 && visited.Add(current); depth++)
+        {
+            if (current == rootPid) { return true; }
+            int parent;
+            if (!parentByPid.TryGetValue(current, out parent)) { return false; }
+            current = parent;
+        }
+        return false;
     }
 
     private static bool ShouldWakeProcessGroup(string processName)
@@ -12770,7 +13222,7 @@ internal static partial class SmartBackgroundNap
             try
             {
                 string safeLabel = label.Replace(' ', '_');
-                File.AppendAllText(logPath, DateTime.Now.ToString("s", CultureInfo.InvariantCulture) + " action=policy process=" + safeLabel + " policy=" + policy + Environment.NewLine, Encoding.UTF8);
+                AppendOperationalLog("action=policy process=" + safeLabel + " policy=" + policy);
             }
             catch
             {
@@ -13369,7 +13821,7 @@ internal static partial class SmartBackgroundNap
                 try
                 {
                     if (!File.Exists(path)) { continue; }
-                    IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(path, Encoding.UTF8));
+                    IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(path, Encoding.UTF8));
                     if (root == null) { continue; }
                     foreach (KeyValuePair<string, object> pair in root)
                     {
@@ -13403,7 +13855,6 @@ internal static partial class SmartBackgroundNap
             string path = GetManualGameInstallPathFile();
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             AtomicWriteJsonMap(path, root);
-            try { File.Copy(path, path + ".lastgood", true); } catch { }
         }
 
         private RunResult ApplyGamePresetFromMessage(IDictionary<string, object> message)
@@ -14652,7 +15103,7 @@ internal static partial class SmartBackgroundNap
             try
             {
                 if (!File.Exists(scorePath)) { LoadRadarMeta(meta); return meta; }
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json)) { LoadRadarMeta(meta); return meta; }
                 IDictionary<string, object> root = JsonCompat.DeserializeObject(json);
                 if (root == null) { LoadRadarMeta(meta); return meta; }
@@ -14770,7 +15221,7 @@ internal static partial class SmartBackgroundNap
             try
             {
                 if (meta == null || !File.Exists(radarPath)) { return; }
-                IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(radarPath, Encoding.UTF8));
+                IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(radarPath, Encoding.UTF8));
                 object items = null;
                 System.Collections.IEnumerable enumerable = root != null && root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
                 if (enumerable == null || items is string) { return; }
@@ -14850,7 +15301,7 @@ internal static partial class SmartBackgroundNap
             try
             {
                 if (String.IsNullOrWhiteSpace(previewPath) || !File.Exists(previewPath)) { return summary; }
-                IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(previewPath, Encoding.UTF8));
+                IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(previewPath, Encoding.UTF8));
                 if (root == null) { return summary; }
                 object items;
                 System.Collections.IEnumerable enumerable = root.TryGetValue("Items", out items) ? items as System.Collections.IEnumerable : null;
@@ -15031,7 +15482,7 @@ internal static partial class SmartBackgroundNap
             try
             {
                 if (!File.Exists(configPath)) { return fallbackIntervalMinutes; }
-                IDictionary<string, object> root = JsonCompat.DeserializeObject(File.ReadAllText(configPath, Encoding.UTF8));
+                IDictionary<string, object> root = JsonCompat.DeserializeObject(ReadAllTextShared(configPath, Encoding.UTF8));
                 object automationObject;
                 if (root == null || !root.TryGetValue("Automation", out automationObject)) { return fallbackIntervalMinutes; }
                 IDictionary<string, object> automation = automationObject as IDictionary<string, object>;
@@ -15078,7 +15529,7 @@ internal static partial class SmartBackgroundNap
             try
             {
                 if (!File.Exists(scorePath)) { return rows; }
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json)) { return rows; }
                 IDictionary<string, object> root = JsonCompat.DeserializeObject(json);
                 if (root == null) { return rows; }
@@ -15352,21 +15803,9 @@ internal static partial class SmartBackgroundNap
 
         private List<string> ReadLastLines(string path, int maxLines)
         {
-            List<string> result = new List<string>();
-            try
-            {
-                if (!File.Exists(path)) { return result; }
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - maxLines);
-                for (int i = start; i < lines.Length; i++)
-                {
-                    if (!String.IsNullOrWhiteSpace(lines[i])) { result.Add(lines[i]); }
-                }
-            }
-            catch
-            {
-            }
-            return result;
+            return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+                ? SmartBackgroundNap.ReadOperationalLogLines(maxLines)
+                : SmartBackgroundNap.ReadTailLines(path, maxLines);
         }
 
         private string FormatActivityLine(string line)
@@ -18011,27 +18450,9 @@ internal static partial class SmartBackgroundNap
 
         private List<string> ReadLastLines(string path, int maxLines)
         {
-            List<string> result = new List<string>();
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    return result;
-                }
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - maxLines);
-                for (int i = start; i < lines.Length; i++)
-                {
-                    if (!String.IsNullOrWhiteSpace(lines[i]))
-                    {
-                        result.Add(lines[i]);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            return result;
+            return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+                ? SmartBackgroundNap.ReadOperationalLogLines(maxLines)
+                : SmartBackgroundNap.ReadTailLines(path, maxLines);
         }
 
         private string FormatActivityLine(string line)
@@ -18086,7 +18507,7 @@ internal static partial class SmartBackgroundNap
                 {
                     return rows;
                 }
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json))
                 {
                     return rows;
@@ -19154,28 +19575,9 @@ internal static partial class SmartBackgroundNap
 
         private List<string> ReadLastLines(string path, int maxLines)
         {
-            List<string> result = new List<string>();
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    return result;
-                }
-
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
-                int start = Math.Max(0, lines.Length - maxLines);
-                for (int i = start; i < lines.Length; i++)
-                {
-                    if (!String.IsNullOrWhiteSpace(lines[i]))
-                    {
-                        result.Add(lines[i]);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            return result;
+            return String.Equals(path, logPath, StringComparison.OrdinalIgnoreCase)
+                ? SmartBackgroundNap.ReadOperationalLogLines(maxLines)
+                : SmartBackgroundNap.ReadTailLines(path, maxLines);
         }
 
         private string FormatActivityLine(string line)
@@ -19238,7 +19640,7 @@ internal static partial class SmartBackgroundNap
                     return rows;
                 }
 
-                string json = File.ReadAllText(scorePath, Encoding.UTF8);
+                string json = ReadAllTextShared(scorePath, Encoding.UTF8);
                 if (String.IsNullOrWhiteSpace(json))
                 {
                     return rows;

@@ -1,7 +1,7 @@
 {
   "name": "smart-background-nap",
   "private": true,
-  "version": "0.12.0",
+  "version": "0.12.2",
   "type": "module",
   "scripts": {
     "build": "node ./site/scripts/build-root-static.mjs",

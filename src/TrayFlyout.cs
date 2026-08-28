@@ -18,9 +18,13 @@ internal static partial class SmartBackgroundNap
 
     private sealed class SmartNapTrayFlyout : System.Windows.Window
     {
+        private const double OpeningFocusGraceMilliseconds = 260.0;
         private readonly TrayFlyoutModel model;
         private readonly Action<string> commandCallback;
         private readonly TrayFlyoutPalette palette;
+        private System.Windows.Threading.DispatcherTimer activationRetryTimer;
+        private DateTime shownAtUtc = DateTime.MinValue;
+        private bool activationObserved;
         private bool closing;
 
         public SmartNapTrayFlyout(TrayFlyoutModel model, Action<string> commandCallback)
@@ -50,13 +54,22 @@ internal static partial class SmartBackgroundNap
                 IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
                 ApplyThemeWindowFrame(hwnd, this.model.ThemeMode, true);
             };
+            Activated += delegate { activationObserved = true; };
             Deactivated += delegate
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (!IsActive) { CloseSafely(); }
+                    if (closing || !IsVisible || IsActive) { return; }
+                    double visibleMilliseconds = (DateTime.UtcNow - shownAtUtc).TotalMilliseconds;
+                    if (!activationObserved || visibleMilliseconds < OpeningFocusGraceMilliseconds)
+                    {
+                        ScheduleActivationRetry(OpeningFocusGraceMilliseconds - visibleMilliseconds);
+                        return;
+                    }
+                    CloseSafely();
                 }), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             };
+            Closed += delegate { StopActivationRetry(); };
             PreviewKeyDown += delegate(object sender, System.Windows.Input.KeyEventArgs e)
             {
                 if (e.Key == System.Windows.Input.Key.Escape)
@@ -69,13 +82,47 @@ internal static partial class SmartBackgroundNap
 
         public void ShowNearCursor()
         {
+            shownAtUtc = DateTime.UtcNow;
             Show();
             UpdateLayout();
             PositionNearCursor();
-            Activate();
+            BringToForeground();
+            ScheduleActivationRetry(90.0);
+        }
+
+        private void BringToForeground()
+        {
+            if (closing || !IsVisible) { return; }
             IntPtr hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-            SetForegroundWindow(hwnd);
-            System.Windows.Input.Keyboard.Focus(FindFirstAction(Content as System.Windows.DependencyObject));
+            bool foreground = hwnd != IntPtr.Zero && SetForegroundWindow(hwnd);
+            bool activated = Activate();
+            if (foreground || activated || IsActive || (hwnd != IntPtr.Zero && GetForegroundWindow() == hwnd))
+            {
+                activationObserved = true;
+                System.Windows.Input.Keyboard.Focus(FindFirstAction(Content as System.Windows.DependencyObject));
+            }
+        }
+
+        private void ScheduleActivationRetry(double delayMilliseconds)
+        {
+            if (closing || !IsVisible) { return; }
+            if (activationRetryTimer == null)
+            {
+                activationRetryTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Input);
+                activationRetryTimer.Tick += delegate
+                {
+                    activationRetryTimer.Stop();
+                    if (!closing && IsVisible && !IsActive) { BringToForeground(); }
+                };
+            }
+            activationRetryTimer.Stop();
+            activationRetryTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(40.0, delayMilliseconds));
+            activationRetryTimer.Start();
+        }
+
+        private void StopActivationRetry()
+        {
+            if (activationRetryTimer != null) { activationRetryTimer.Stop(); }
         }
 
         private System.Windows.FrameworkElement BuildContent()
@@ -358,6 +405,7 @@ internal static partial class SmartBackgroundNap
         {
             if (closing) { return; }
             closing = true;
+            StopActivationRetry();
             try { Close(); } catch { }
         }
 
@@ -410,6 +458,9 @@ internal static partial class SmartBackgroundNap
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);

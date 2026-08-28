@@ -109,14 +109,19 @@ internal static class Program
                 try
                 {
                     IntPtr flyoutHandle = new WindowInteropHelper(flyout).Handle;
+                    result.SurvivedInitialFocusTransition = flyout.IsVisible && flyoutHandle != IntPtr.Zero;
                     result.VisibleBeforeDeactivation = flyout.IsVisible && flyoutHandle != IntPtr.Zero;
                     result.ActiveBeforeDeactivation = flyout.IsActive;
+                    result.ReactivatedAfterInitialFocusTransition = flyout.IsActive;
                     result.SystemBackdropType = ReadDwmInt(flyoutHandle, DwmSystemBackdropType);
                     result.CornerPreference = ReadDwmInt(flyoutHandle, DwmWindowCornerPreference);
                     CaptureWindow(flyoutHandle, screenshotPath, result);
 
-                    probe = CreateProbeWindow();
-                    probe.Show();
+                    if (probe == null)
+                    {
+                        probe = CreateProbeWindow();
+                        probe.Show();
+                    }
                     probe.Activate();
                     Keyboard.Focus(probe);
                     SetForegroundWindow(new WindowInteropHelper(probe).Handle);
@@ -145,7 +150,22 @@ internal static class Program
                 }
             };
 
+            DispatcherTimer initialFocusTimer = new DispatcherTimer(DispatcherPriority.Input)
+            {
+                Interval = TimeSpan.FromMilliseconds(45),
+            };
+            initialFocusTimer.Tick += delegate
+            {
+                initialFocusTimer.Stop();
+                probe = CreateProbeWindow();
+                probe.Show();
+                probe.Activate();
+                Keyboard.Focus(probe);
+                SetForegroundWindow(new WindowInteropHelper(probe).Handle);
+            };
+
             showNearCursor.Invoke(flyout, null);
+            initialFocusTimer.Start();
             captureTimer.Start();
             int exitCode = application.Run();
             result.ExitCode = exitCode;
@@ -249,6 +269,8 @@ internal static class Program
         public string ResultPath { get; set; }
         public bool VisibleBeforeDeactivation { get; set; }
         public bool ActiveBeforeDeactivation { get; set; }
+        public bool SurvivedInitialFocusTransition { get; set; }
+        public bool ReactivatedAfterInitialFocusTransition { get; set; }
         public bool ClosedEventObserved { get; set; }
         public bool ClosedAfterDeactivation { get; set; }
         public bool ProbeActive { get; set; }
@@ -267,6 +289,8 @@ internal static class Program
             {
                 return String.IsNullOrWhiteSpace(Error) &&
                     String.IsNullOrWhiteSpace(UnexpectedCommand) &&
+                    SurvivedInitialFocusTransition &&
+                    ReactivatedAfterInitialFocusTransition &&
                     VisibleBeforeDeactivation &&
                     ClosedAfterDeactivation &&
                     CaptureWidth >= 300 &&

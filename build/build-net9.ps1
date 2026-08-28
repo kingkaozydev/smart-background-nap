@@ -139,6 +139,20 @@ if (-not $dotnet) {
     throw "A .NET 9 SDK was not found. Install the SDK or run build\install-dotnet9-sdk.ps1 first."
 }
 
+foreach ($engineGuard in @(
+    (Join-Path $projectRoot "tests\engine-regression-guard.ps1"),
+    (Join-Path $projectRoot "tests\engine-io-guard.ps1"),
+    (Join-Path $projectRoot "tests\engine-runtime-smoke.ps1")
+)) {
+    if (-not (Test-Path -LiteralPath $engineGuard)) {
+        throw "Engine guard was not found: $engineGuard"
+    }
+    & $engineGuard
+    if ($LASTEXITCODE -ne 0) {
+        throw "Engine guard failed with exit code $LASTEXITCODE`: $engineGuard"
+    }
+}
+
 $trayMenuGuard = Join-Path $projectRoot "tests\tray-menu-guard.ps1"
 if (-not (Test-Path -LiteralPath $trayMenuGuard)) {
     throw "Tray menu guard was not found: $trayMenuGuard"
@@ -213,6 +227,21 @@ if ($LASTEXITCODE -ne 0) {
 $publishedExe = Join-Path $publishDir "SmartBackgroundNap.exe"
 if (-not (Test-Path -LiteralPath $publishedExe)) {
     throw "Published EXE not found: $publishedExe"
+}
+
+$builtAssembly = Join-Path $baseOutputPath (Join-Path $Configuration "net9.0-windows\win-x64\SmartBackgroundNap.dll")
+if (-not (Test-Path -LiteralPath $builtAssembly)) {
+    $builtAssembly = Get-ChildItem -LiteralPath $baseOutputPath -Filter "SmartBackgroundNap.dll" -File -Recurse -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $builtAssembly -or -not (Test-Path -LiteralPath $builtAssembly)) {
+    throw "Published Smart Nap assembly was not found for the engine I/O smoke test."
+}
+$engineIoSmoke = Join-Path $projectRoot "tests\engine-io-smoke.ps1"
+& $engineIoSmoke -DotNetPath $dotnet -AssemblyPath $builtAssembly -BuildDataRoot $buildDataRoot
+if ($LASTEXITCODE -ne 0) {
+    throw "Engine .NET I/O smoke failed with exit code $LASTEXITCODE."
 }
 
 $signingRequested = $SignArtifacts -or $env:SMART_NAP_SIGN_ARTIFACTS -eq "1"

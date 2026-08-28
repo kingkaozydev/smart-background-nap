@@ -40,6 +40,7 @@ if (-not $nap -or -not $nap.Enabled) {
 $smart = $config.SmartMode
 $shaderBoost = $config.ShaderBoost
 
+$script:readOnlyPassActive = ($Action -eq "Status" -or [bool]$Preview)
 if (-not $LogPath) {
     $workspace = $PSScriptRoot
     $outDir = Join-Path $workspace "outputs"
@@ -51,7 +52,9 @@ if (-not $LogPath) {
         $LogPath = Join-Path $outDir (Split-Path -Leaf $LogPath)
     }
 }
-New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+if ($Action -ne "Status") {
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+}
 $protectStatePath = Join-Path $outDir "background-nap-protect-latest.json"
 $burstStatePath = Join-Path $outDir "background-nap-burst-latest.json"
 $trimStatePath = Join-Path $outDir "background-nap-trim-latest.json"
@@ -80,6 +83,11 @@ $engineHealthStatePath = Join-Path $outDir "background-nap-engine-health-latest.
 $rollbackAuditStatePath = Join-Path $outDir "background-nap-rollback-audit-latest.json"
 $rollbackStatePath = Join-Path $outDir "background-nap-rollback-state-latest.json"
 $diagnosticLogPath = Join-Path $outDir "background-nap-diagnostics.log"
+$enginePassLockPath = Join-Path $outDir "background-nap-engine-pass"
+$operationalLogMaxBytes = 8MB
+$operationalLogArchiveCount = 3
+$script:atomicCleanupTargets = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:previewOutputWriteActive = $false
 
 $priorityClass = [string]$nap.PriorityClass
 $targetPriorityClass = [System.Enum]::Parse([System.Diagnostics.ProcessPriorityClass], $priorityClass, $true)
@@ -1371,21 +1379,165 @@ function Get-TrimIdentityKey {
     return ("pidname:" + $Process.Id.ToString() + ":" + $Process.ProcessName.ToLowerInvariant())
 }
 
+function Read-Utf8TextShared {
+    param([string]$Path)
+
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $reader = New-Object System.IO.StreamReader($stream, (New-Object System.Text.UTF8Encoding($false)), $true)
+        return $reader.ReadToEnd()
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Enter-ExclusiveFileLock {
+    param(
+        [string]$TargetPath,
+        [int]$TimeoutMs = 5000
+    )
+
+    $lockPath = $TargetPath + ".lock"
+    $directory = [System.IO.Path]::GetDirectoryName($lockPath)
+    if (-not [string]::IsNullOrWhiteSpace($directory)) {
+        [System.IO.Directory]::CreateDirectory($directory) | Out-Null
+    }
+
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            return New-Object System.IO.FileStream(
+                $lockPath,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None,
+                1,
+                [System.IO.FileOptions]::DeleteOnClose
+            )
+        } catch [System.IO.IOException] {
+        } catch [System.UnauthorizedAccessException] {
+        }
+        Start-Sleep -Milliseconds 40
+    } while ($timer.ElapsedMilliseconds -lt [math]::Max(1, $TimeoutMs))
+
+    throw "Timed out waiting for the Smart Nap file lock: $TargetPath"
+}
+
+function Move-PreparedFileAtomically {
+    param(
+        [string]$PreparedPath,
+        [string]$TargetPath,
+        [string]$ReplaceBackupPath
+    )
+
+    $lastError = $null
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        try {
+            if ([System.IO.File]::Exists($ReplaceBackupPath)) { [System.IO.File]::Delete($ReplaceBackupPath) }
+            if ([System.IO.File]::Exists($TargetPath)) {
+                [System.IO.File]::Replace($PreparedPath, $TargetPath, $ReplaceBackupPath, $true)
+            } else {
+                [System.IO.File]::Move($PreparedPath, $TargetPath)
+            }
+            return
+        } catch [System.IO.IOException] {
+            $lastError = $_.Exception
+        } catch [System.UnauthorizedAccessException] {
+            $lastError = $_.Exception
+        }
+
+        if (-not [System.IO.File]::Exists($PreparedPath) -and [System.IO.File]::Exists($TargetPath)) { return }
+        Start-Sleep -Milliseconds (40 * ($attempt + 1))
+    }
+
+    if ($lastError) { throw $lastError }
+    throw "Could not atomically replace Smart Nap state: $TargetPath"
+}
+
+function Write-AtomicUtf8Text {
+    param(
+        [string]$Path,
+        [string]$Text
+    )
+
+    $isPreviewOutput = $script:previewOutputWriteActive -and
+        -not [string]::IsNullOrWhiteSpace([string]$previewPath) -and
+        [string]::Equals([string]$Path, [string]$previewPath, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($script:readOnlyPassActive -and -not $isPreviewOutput) { return }
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    if (-not [string]::IsNullOrWhiteSpace($directory)) {
+        [System.IO.Directory]::CreateDirectory($directory) | Out-Null
+    }
+
+    $tempPath = $Path + ".tmp-" + [Guid]::NewGuid().ToString("N")
+    $replaceBackupPath = $Path + ".replace-" + [Guid]::NewGuid().ToString("N")
+    $writeLock = $null
+    $stream = $null
+    try {
+        $writeLock = Enter-ExclusiveFileLock -TargetPath $Path -TimeoutMs 5000
+        if ($script:atomicCleanupTargets.Add($Path)) {
+            $directoryPath = [System.IO.Path]::GetDirectoryName($Path)
+            $fileName = [System.IO.Path]::GetFileName($Path)
+            $cutoffUtc = (Get-Date).ToUniversalTime().AddMinutes(-30)
+            if (-not [string]::IsNullOrWhiteSpace($directoryPath) -and [System.IO.Directory]::Exists($directoryPath)) {
+                foreach ($pattern in @($fileName + ".tmp-*", $fileName + ".replace-*")) {
+                    foreach ($artifact in @([System.IO.Directory]::EnumerateFiles($directoryPath, $pattern, [System.IO.SearchOption]::TopDirectoryOnly))) {
+                        try {
+                            if ([System.IO.File]::GetLastWriteTimeUtc($artifact) -lt $cutoffUtc) { [System.IO.File]::Delete($artifact) }
+                        } catch { }
+                    }
+                }
+            }
+        }
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        $payload = $encoding.GetBytes([string]$Text)
+        $stream = New-Object System.IO.FileStream(
+            $tempPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read,
+            65536,
+            [System.IO.FileOptions]::WriteThrough
+        )
+        if ($payload.Length -gt 0) { $stream.Write($payload, 0, $payload.Length) }
+        $stream.Flush($true)
+        $stream.Dispose()
+        $stream = $null
+        Move-PreparedFileAtomically -PreparedPath $tempPath -TargetPath $Path -ReplaceBackupPath $replaceBackupPath
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        if ($writeLock) { $writeLock.Dispose() }
+        try { if ([System.IO.File]::Exists($tempPath)) { [System.IO.File]::Delete($tempPath) } } catch { }
+        try { if ([System.IO.File]::Exists($replaceBackupPath)) { [System.IO.File]::Delete($replaceBackupPath) } } catch { }
+    }
+}
+
+function Read-StateObject {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $json = Read-Utf8TextShared -Path $Path
+        if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+        return ($json | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
 function Read-StateArray {
     param([string]$Path)
 
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return @()
-    }
-
-    try {
-        $data = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-        if ($data -and $data.Items) {
-            return @($data.Items)
-        }
-    } catch {
-    }
-
+    $data = Read-StateObject -Path $Path
+    if ($data -and $data.Items) { return @($data.Items) }
     return @()
 }
 
@@ -1395,11 +1547,10 @@ function Write-StateArray {
         [array]$Items
     )
 
-    $state = [pscustomobject]@{
+    Write-StateObject -Path $Path -Depth 6 -Value ([pscustomobject]@{
         Timestamp = (Get-Date).ToString("o")
         Items = @($Items)
-    }
-    $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8
+    })
 }
 
 function Write-StateObject {
@@ -1409,7 +1560,118 @@ function Write-StateObject {
         [int]$Depth = 7
     )
 
-    $Value | ConvertTo-Json -Depth $Depth | Set-Content -LiteralPath $Path -Encoding UTF8
+    $isPreviewOutput = $script:previewOutputWriteActive -and
+        -not [string]::IsNullOrWhiteSpace([string]$previewPath) -and
+        [string]::Equals([string]$Path, [string]$previewPath, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($script:readOnlyPassActive -and -not $isPreviewOutput) { return }
+    $json = $Value | ConvertTo-Json -Depth $Depth
+    Write-AtomicUtf8Text -Path $Path -Text ($json + [Environment]::NewLine)
+}
+
+function Limit-OperationalLogFileUnderLock {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.File]::Exists($Path)) { return }
+    $source = $null
+    $target = $null
+    $tempPath = $Path + ".tmp-" + [System.Diagnostics.Process]::GetCurrentProcess().Id + "-" + [guid]::NewGuid().ToString("N")
+    try {
+        $info = New-Object System.IO.FileInfo($Path)
+        if ($info.Length -le $operationalLogMaxBytes) { return }
+
+        $source = New-Object System.IO.FileStream(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $bytesToRead = [int][math]::Min([int64]$source.Length, [int64]$operationalLogMaxBytes)
+        $offset = [math]::Max([int64]0, [int64]$source.Length - $bytesToRead)
+        [void]$source.Seek($offset, [System.IO.SeekOrigin]::Begin)
+        $buffer = New-Object byte[] $bytesToRead
+        $read = 0
+        while ($read -lt $buffer.Length) {
+            $chunk = $source.Read($buffer, $read, $buffer.Length - $read)
+            if ($chunk -le 0) { break }
+            $read += $chunk
+        }
+        $source.Dispose()
+        $source = $null
+
+        $start = 0
+        if ($offset -gt 0) {
+            while ($start -lt $read -and $buffer[$start] -ne 10) { $start++ }
+            if ($start -lt $read) { $start++ } else { $start = 0 }
+        }
+
+        $target = New-Object System.IO.FileStream(
+            $tempPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::Read,
+            65536,
+            [System.IO.FileOptions]::WriteThrough
+        )
+        $count = [math]::Max(0, $read - $start)
+        if ($count -gt 0) { $target.Write($buffer, $start, $count) }
+        $target.Flush($true)
+        $target.Dispose()
+        $target = $null
+
+        [System.IO.File]::Delete($Path)
+        [System.IO.File]::Move($tempPath, $Path)
+    } catch {
+    } finally {
+        if ($source) { $source.Dispose() }
+        if ($target) { $target.Dispose() }
+        try { if ([System.IO.File]::Exists($tempPath)) { [System.IO.File]::Delete($tempPath) } } catch { }
+    }
+}
+
+function Rotate-OperationalLogUnderLock {
+    if (-not [System.IO.File]::Exists($LogPath)) { return }
+    try {
+        for ($archive = 1; $archive -le $operationalLogArchiveCount; $archive++) {
+            Limit-OperationalLogFileUnderLock -Path ($LogPath + "." + $archive)
+        }
+        if ((New-Object System.IO.FileInfo($LogPath)).Length -lt $operationalLogMaxBytes) { return }
+        for ($index = $operationalLogArchiveCount; $index -ge 1; $index--) {
+            $source = if ($index -eq 1) { $LogPath } else { $LogPath + "." + ($index - 1) }
+            $destination = $LogPath + "." + $index
+            if ([System.IO.File]::Exists($destination)) { [System.IO.File]::Delete($destination) }
+            if ([System.IO.File]::Exists($source)) { [System.IO.File]::Move($source, $destination) }
+        }
+        Limit-OperationalLogFileUnderLock -Path ($LogPath + ".1")
+    } catch {
+    }
+}
+
+function Write-OperationalLogLine {
+    param([string]$Line)
+
+    if ($script:readOnlyPassActive) { return $false }
+    $writeLock = $null
+    $stream = $null
+    try {
+        $writeLock = Enter-ExclusiveFileLock -TargetPath $LogPath -TimeoutMs 2500
+        Rotate-OperationalLogUnderLock
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        $payload = $encoding.GetBytes(([string]$Line).TrimEnd("`r", "`n") + [Environment]::NewLine)
+        $stream = New-Object System.IO.FileStream(
+            $LogPath,
+            [System.IO.FileMode]::Append,
+            [System.IO.FileAccess]::Write,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        )
+        $stream.Write($payload, 0, $payload.Length)
+        $stream.Flush()
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        if ($writeLock) { $writeLock.Dispose() }
+    }
 }
 
 function Test-NameInSet {
@@ -2816,15 +3078,15 @@ function Remove-ZeroPingQosManagedPolicies {
 function Ensure-ZeroPingQosPolicy {
     param([object]$Context)
     if ([string]::IsNullOrWhiteSpace([string]$networkUdpGuardQosMode) -or [string]::Equals([string]$networkUdpGuardQosMode, "Off", [System.StringComparison]::OrdinalIgnoreCase)) {
-        [void](Remove-ZeroPingQosManagedPolicies)
+        if (-not $script:readOnlyPassActive) { [void](Remove-ZeroPingQosManagedPolicies) }
         return "Off"
     }
     if (-not $networkUdpGuardEnabled) {
-        [void](Remove-ZeroPingQosManagedPolicies)
+        if (-not $script:readOnlyPassActive) { [void](Remove-ZeroPingQosManagedPolicies) }
         return "Off"
     }
     if (-not $Context -or -not [bool]$Context.Active) {
-        [void](Remove-ZeroPingQosManagedPolicies)
+        if (-not $script:readOnlyPassActive) { [void](Remove-ZeroPingQosManagedPolicies) }
         return "Ready"
     }
     if (-not (Test-ProcessElevatedRuntime)) { return "NeedsAdmin" }
@@ -2846,6 +3108,13 @@ function Ensure-ZeroPingQosPolicy {
     foreach ($path in @($paths)) {
         $name = $prefix + " " + (Get-StableShortHash -Text ([string]$path))
         if (-not $targetNames.Contains($name)) { [void]$targetNames.Add($name) }
+    }
+    if ($script:readOnlyPassActive) {
+        $existingNames = @((Get-ZeroPingQosManagedPolicies) | ForEach-Object { [string]$_.Name })
+        foreach ($targetName in @($targetNames)) {
+            if ($existingNames -contains [string]$targetName) { return "Active" }
+        }
+        return "Ready"
     }
     [void](Remove-ZeroPingQosManagedPolicies -KeepNames ([string[]]@($targetNames)))
 
@@ -3008,7 +3277,7 @@ function Get-GpuPressureSnapshot {
         ProcessDedicatedMBByPid = $dedicated
         ProcessSharedMBByPid = $shared
     }
-    try { $snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $gpuPressureStatePath -Encoding UTF8 } catch { }
+    try { Write-StateObject -Path $gpuPressureStatePath -Depth 6 -Value $snapshot } catch { }
     return $snapshot
 }
 
@@ -3118,7 +3387,7 @@ function Write-RollbackAudit {
             EcoOk = @($items | Where-Object { [string]$_.PowerThrottling -eq "OK" }).Count
             Errors = @($items | Where-Object { ([string]$_.PriorityRestore + [string]$_.Priority + [string]$_.MemoryPriority + [string]$_.IoPriority + [string]$_.CpuAffinity + [string]$_.PowerThrottling) -match "Error|Denied|Access" } | Select-Object -First 12)
         }
-        $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $rollbackAuditStatePath -Encoding UTF8
+        Write-StateObject -Path $rollbackAuditStatePath -Depth 5 -Value $state
     } catch { }
 }
 
@@ -3164,6 +3433,7 @@ function Write-EngineDiagnostic {
         [object]$Data
     )
 
+    if ($script:readOnlyPassActive) { return }
     if ((Get-DiagnosticLevelValue -Level $Level) -gt (Get-DiagnosticLevelValue -Level $diagnosticLevel)) { return }
     try {
         Rotate-LogFile -Path $diagnosticLogPath -MaxMB $diagnosticMaxMB -MaxFiles $diagnosticMaxFiles
@@ -3312,7 +3582,7 @@ function Get-StreamingContext {
         Processes = @($streamingApps | Select-Object -First 8)
         Helpers = @($streamingHelpers | Sort-Object CpuPercent -Descending | Select-Object -First 8)
     }
-    try { $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $streamGuardStatePath -Encoding UTF8 } catch { }
+    try { Write-StateObject -Path $streamGuardStatePath -Depth 6 -Value $state } catch { }
     return $state
 }
 
@@ -3336,7 +3606,7 @@ function Get-GpuOptimizationContext {
         Reason = ""
     }
     if (-not $gpuPressureMonitor) {
-        try { $base | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $gpuOptimizationStatePath -Encoding UTF8 } catch { }
+        try { Write-StateObject -Path $gpuOptimizationStatePath -Depth 5 -Value $base } catch { }
         return $base
     }
 
@@ -3362,7 +3632,7 @@ function Get-GpuOptimizationContext {
     }
     if (-not $anchor) {
         $base.Reason = "No protected game workload detected"
-        try { $base | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $gpuOptimizationStatePath -Encoding UTF8 } catch { }
+        try { Write-StateObject -Path $gpuOptimizationStatePath -Depth 5 -Value $base } catch { }
         return $base
     }
 
@@ -3409,7 +3679,7 @@ function Get-GpuOptimizationContext {
         Strategy = $strategy
         Reason = $reason
     }
-    try { $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $gpuOptimizationStatePath -Encoding UTF8 } catch { }
+    try { Write-StateObject -Path $gpuOptimizationStatePath -Depth 5 -Value $state } catch { }
     return $state
 }
 
@@ -3679,6 +3949,7 @@ function Get-ShaderBoostCoordinator {
     )
 
     $started = Get-Date
+    $previousState = Read-StateObject -Path $shaderBoostStatePath
     $modules = @(
         "ShaderBoostCoordinator",
         "ShaderCapabilityDetector",
@@ -3874,15 +4145,18 @@ function Get-ShaderBoostCoordinator {
         ErrorCode = 0
     }
     try {
-        if (-not (Get-Variable -Name lastShaderBoostLogKey -Scope Script -ErrorAction SilentlyContinue)) { $script:lastShaderBoostLogKey = "" }
         $logKey = "{0}|{1}|{2}|{3}|{4}|{5}" -f $stateName, $gamePid, [bool]$state.CompilationPossible, [bool]$driverChange.Changed, [bool]$gameUpdate.Changed, $readiness
-        if ($script:lastShaderBoostLogKey -ne $logKey) {
-            Write-EngineDiagnostic -Level "Info" -Event "ShaderBoost initialized" -Data $eventData
+        $previousLogKey = ""
+        if ($previousState) {
+            $previousLogKey = "{0}|{1}|{2}|{3}|{4}|{5}" -f ([string]$previousState.State), ([int]$previousState.GamePid), ([bool]$previousState.CompilationPossible), ([bool]$previousState.DriverChange.Changed), ([bool]$previousState.GameUpdate.Changed), ([int]$previousState.Readiness)
+        }
+        if ($previousLogKey -ne $logKey) {
+            $eventName = if ([string]::IsNullOrWhiteSpace($previousLogKey)) { "ShaderBoost initialized" } else { "ShaderBoost state changed" }
+            Write-EngineDiagnostic -Level "Info" -Event $eventName -Data $eventData
             if ($driverChange -and [bool]$driverChange.Changed) { Write-EngineDiagnostic -Level "Info" -Event "Driver change detected" -Data $eventData }
             if ($gameUpdate -and [bool]$gameUpdate.Changed) { Write-EngineDiagnostic -Level "Info" -Event "Game update detected" -Data $eventData }
             if ($stateName -in @("CacheCold", "CacheOutdated")) { Write-EngineDiagnostic -Level "Info" -Event "Cache marked cold" -Data $eventData }
             if ($compilation -and [bool]$compilation.Possible) { Write-EngineDiagnostic -Level "Info" -Event "Possible shader compilation detected" -Data $eventData }
-            $script:lastShaderBoostLogKey = $logKey
         }
     } catch { }
     return $state
@@ -3923,7 +4197,7 @@ function Write-EngineHealthState {
             Elevated = (Test-ProcessElevatedRuntime)
         }
         $script:currentEngineHealth = $state
-        $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $engineHealthStatePath -Encoding UTF8
+        Write-StateObject -Path $engineHealthStatePath -Depth 5 -Value $state
         Write-EngineDiagnostic -Level "Info" -Event "health" -Data $state
     } catch { }
 }
@@ -4047,7 +4321,7 @@ function Get-UdpGuardContext {
 function Write-UdpGuardState {
     try {
         $state = if ($script:currentUdpGuard) { $script:currentUdpGuard } else { [pscustomobject]@{ Enabled=[bool]$networkUdpGuardEnabled; Active=$false; Mode="Off"; Game=""; GamePid=0; GamePath=""; GameRoot=""; EndpointCount=0; ProcessCount=0; Confidence=0; ConfidenceLabel="None"; Reason=""; Source=""; ShieldMode="Off"; ProtectedCount=0; ProtectedPids=@(); ProtectedPaths=@(); Signals=@(); QosStatus=if($networkUdpGuardEnabled){"Ready"}else{"Off"}; NoStackTweaks=[bool]$networkUdpGuardNoStackTweaks } }
-        $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $udpGuardStatePath -Encoding UTF8
+        Write-StateObject -Path $udpGuardStatePath -Depth 6 -Value $state
     } catch { }
 }
 
@@ -5322,6 +5596,32 @@ function Test-StateProcessIdentity {
     return $true
 }
 
+function Get-LiveForegroundProtectionContext {
+    $foregroundPid = [BackgroundNapNative]::GetForegroundPid()
+    $foregroundProcess = if ($foregroundPid -gt 0) { Get-Process -Id $foregroundPid -ErrorAction SilentlyContinue } else { $null }
+    $processes = @(Get-Process -ErrorAction SilentlyContinue)
+    $parentByPid = Get-ProcessParentIdMap
+    $treePids = ConvertTo-ProcessIdSet -Value (Get-RelatedProcessIdSet -RootPid $foregroundPid -ParentByPid $parentByPid -Processes $processes -MaxDepth 5)
+    return [pscustomobject]@{
+        Pid = [int]$foregroundPid
+        ProcessName = if ($foregroundProcess) { [string]$foregroundProcess.ProcessName } else { "" }
+        TreePids = $treePids
+    }
+}
+
+function Test-LiveForegroundProtected {
+    param(
+        [object]$Context,
+        [System.Diagnostics.Process]$Process
+    )
+
+    if (-not $Context -or -not $Process) { return $false }
+    if ([int]$Context.Pid -eq [int]$Process.Id) { return $true }
+    if ($Context.TreePids -and $Context.TreePids.Contains([int]$Process.Id)) { return $true }
+    if ($skipForegroundName -and -not [string]::IsNullOrWhiteSpace([string]$Context.ProcessName) -and [string]$Context.ProcessName -ieq [string]$Process.ProcessName) { return $true }
+    return $false
+}
+
 function Get-ProcessStartAgeSeconds {
     param([System.Diagnostics.Process]$Process)
 
@@ -6232,11 +6532,13 @@ function Get-BackgroundProcessRows {
     $burstMap = Read-BurstMap
 
     $foregroundSwitchItem = $null
-    if ($foregroundSwitchAccelerator -and $foreground.Id -gt 0 -and $foreground.ProcessName) {
+    if (-not $script:readOnlyPassActive -and $foregroundSwitchAccelerator -and $foreground.Id -gt 0 -and $foreground.ProcessName) {
         $foregroundSwitchItem = Add-ForegroundSwitchObservation -Map $script:foregroundSwitchMap -ProcessName ([string]$foreground.ProcessName) -Path ([string]$foreground.Path) -ProcessId ([int]$foreground.Id)
+    } elseif ($foregroundSwitchAccelerator -and $foreground.Id -gt 0 -and $foreground.ProcessName) {
+        $foregroundSwitchItem = Get-ForegroundSwitchProfile -ProcessName ([string]$foreground.ProcessName) -Path ([string]$foreground.Path)
     }
 
-    if ($smartAutoProtect -and $foreground.Id -gt 0) {
+    if (-not $script:readOnlyPassActive -and $smartAutoProtect -and $foreground.Id -gt 0) {
         $fgProc = Get-Process -Id $foreground.Id -ErrorAction SilentlyContinue
         if ($fgProc) {
             Add-TemporaryProtection -Map $protectMap -Process $fgProc -Path $foreground.Path -Reason "ForegroundWake" -Minutes $autoProtectForegroundMinutes
@@ -6253,7 +6555,7 @@ function Get-BackgroundProcessRows {
     $all = @(Get-Process -ErrorAction SilentlyContinue | Sort-Object ProcessName, Id)
     $parentByPid = Get-ProcessParentIdMap
     $foregroundTreePids = ConvertTo-ProcessIdSet -Value (Get-RelatedProcessIdSet -RootPid ([int]$foreground.Id) -ParentByPid $parentByPid -Processes $all -MaxDepth 5)
-    if ($smartAutoProtect -and $foregroundTreePids -and $foregroundTreePids.Count -gt 1) {
+    if (-not $script:readOnlyPassActive -and $smartAutoProtect -and $foregroundTreePids -and $foregroundTreePids.Count -gt 1) {
         foreach ($treeProc in @($all | Where-Object { $foregroundTreePids.Contains([int]$_.Id) })) {
             if ([int]$treeProc.Id -eq [int]$currentPid) { continue }
             if ([int]$treeProc.Id -eq [int]$foreground.Id) { continue }
@@ -6274,7 +6576,7 @@ function Get-BackgroundProcessRows {
     $script:currentShaderBoost = Get-ShaderBoostCoordinator -Foreground $foreground -Processes $all -CpuMap $cpuPercentByPid -GpuSnapshot $script:currentGpuPressure -UdpGuard $script:currentUdpGuard
     Write-IntentState
     Write-UdpGuardState
-    if ($smartAutoProtect -and $script:currentUdpGuard -and [bool]$script:currentUdpGuard.Active) {
+    if (-not $script:readOnlyPassActive -and $smartAutoProtect -and $script:currentUdpGuard -and [bool]$script:currentUdpGuard.Active) {
         $guardPids = @($script:currentUdpGuard.ProtectedPids)
         if ($guardPids.Count -eq 0 -and [int]$script:currentUdpGuard.GamePid -gt 0) { $guardPids = @([int]$script:currentUdpGuard.GamePid) }
         foreach ($guardPid in $guardPids) {
@@ -6317,10 +6619,10 @@ function Get-BackgroundProcessRows {
         try { $handleCount = [int]$p.HandleCount } catch { $handleCount = 0 }
         try { $threadCount = @($p.Threads).Count } catch { $threadCount = 0 }
 
-        if ($path -and $smartAutoProtect -and $skipHighCpu -and $cpuPercent -ge $effectiveHighCpuThreshold -and -not $foregroundTreeProtected -and -not $newProcessStabilizing -and $role -notin @("StreamHelper", "LauncherHelper")) {
+        if (-not $script:readOnlyPassActive -and $path -and $smartAutoProtect -and $skipHighCpu -and $cpuPercent -ge $effectiveHighCpuThreshold -and -not $foregroundTreeProtected -and -not $newProcessStabilizing -and $role -notin @("StreamHelper", "LauncherHelper")) {
             Add-TemporaryProtection -Map $protectMap -Process $p -Path $path -Reason "ActiveCpu" -Minutes $autoProtectHighCpuMinutes
         }
-        if ($path -and $smartBurstWatcher -and $p.Id -ne $foreground.Id -and $cpuPercent -ge $burstCpuThreshold -and $cpuPercent -lt $effectiveHighCpuThreshold) {
+        if (-not $script:readOnlyPassActive -and $path -and $smartBurstWatcher -and $p.Id -ne $foreground.Id -and $cpuPercent -ge $burstCpuThreshold -and $cpuPercent -lt $effectiveHighCpuThreshold) {
             Add-BurstObservation -Map $burstMap -Process $p -Path $path -CpuPercent $cpuPercent
         }
 
@@ -6426,6 +6728,18 @@ function Get-BackgroundProcessRows {
     return $rows
 }
 
+function Remove-StaleStateSnapshots {
+    param([int]$Keep = 20)
+
+    if ($Keep -lt 1) { $Keep = 1 }
+    $snapshots = @(Get-ChildItem -LiteralPath $outDir -Filter "background-nap-state-*.json" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^background-nap-state-\d{8}-\d{6}\.json$' } |
+        Sort-Object LastWriteTimeUtc -Descending)
+    foreach ($snapshot in @($snapshots | Select-Object -Skip $Keep)) {
+        try { [System.IO.File]::Delete($snapshot.FullName) } catch { }
+    }
+}
+
 function New-StateSnapshot {
     param([array]$Rows)
 
@@ -6472,10 +6786,11 @@ function New-StateSnapshot {
             }
         })
     }
-    $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $path -Encoding UTF8
+    Write-StateObject -Path $path -Depth 5 -Value $state
     if ($rollbackAudit) {
-        try { $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $rollbackStatePath -Encoding UTF8 } catch { }
+        try { Write-StateObject -Path $rollbackStatePath -Depth 5 -Value $state } catch { }
     }
+    if ($StateMode -eq "Timestamp") { Remove-StaleStateSnapshots -Keep 20 }
     return $path
 }
 
@@ -6541,7 +6856,7 @@ function Write-ApplySummaryLog {
     if (Test-StreamingSafeLaneActive) {
         $line += " streamGuard=active streamHelpers={0} streamGameProtect={1}" -f (@($Results | Where-Object { [string]$_.Role -eq "StreamHelper" }).Count), (@($Results | Where-Object { [string]$_.GuardReason -eq "StreamGameGuard" }).Count)
     }
-    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    [void](Write-OperationalLogLine -Line $line)
     Write-EngineDiagnostic -Level "Info" -Event $actionName -Data ([pscustomobject]@{
         Targets = $count
         Processes = $processCount
@@ -6729,7 +7044,7 @@ function Write-NapScore {
     $healthStatus = if ($script:currentEngineHealth) { [string]$script:currentEngineHealth.Status } else { "Unknown" }
     $healthSummary = if ($script:currentEngineHealth) { [string]$script:currentEngineHealth.Summary } else { "Pending" }
 
-    [pscustomobject]@{
+    $score = [pscustomobject]@{
         Timestamp = (Get-Date).ToString("o")
         AppCount = $groups.Count
         ProcessCount = @($Results).Count
@@ -6838,16 +7153,22 @@ function Write-NapScore {
         StreamGameProtectedCount = @($Results | Where-Object { [string]$_.GuardReason -eq "StreamGameGuard" }).Count
         Preview = [bool]$PreviewMode
         Items = $items
-    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Path -Encoding UTF8
+    }
+    Write-StateObject -Path $Path -Depth 6 -Value $score
 }
 
 function Invoke-ApplyOnce {
     param([bool]$SaveState = $true, [bool]$PreviewMode = $false)
 
-    if ($smartLearning) {
-        $script:learningMap = Read-LearningMap
-        $script:currentMemoryPressure = Get-SystemMemoryPressure
-    }
+    $enginePassLock = $null
+    try {
+        if (-not $PreviewMode) {
+            $enginePassLock = Enter-ExclusiveFileLock -TargetPath $enginePassLockPath -TimeoutMs 30000
+        }
+        if ($smartLearning) {
+            $script:learningMap = Read-LearningMap
+            $script:currentMemoryPressure = Get-SystemMemoryPressure
+        }
 
     $rows = @(Get-BackgroundProcessRows)
     $targetLimit = Get-EffectiveMaxTargets
@@ -6866,11 +7187,19 @@ function Invoke-ApplyOnce {
     $vramActionTargetsUsed = 0
     $gameVramPriorityAffinityTargetsUsed = 0
     $trimTargetsUsed = 0
+    $liveForegroundContext = Get-LiveForegroundProtectionContext
     $results = foreach ($row in $targets) {
         $p = Get-Process -Id $row.Id -ErrorAction SilentlyContinue
         if (-not $p) {
             continue
         }
+        $currentPath = Get-ProcessPathText -Process $p
+        if (-not (Test-StateProcessIdentity -Item $row -Process $p -Path $currentPath)) { continue }
+        $observedForegroundPid = [BackgroundNapNative]::GetForegroundPid()
+        if (-not $liveForegroundContext -or [int]$liveForegroundContext.Pid -ne [int]$observedForegroundPid) {
+            $liveForegroundContext = Get-LiveForegroundProtectionContext
+        }
+        if (Test-LiveForegroundProtected -Context $liveForegroundContext -Process $p) { continue }
 
         $policy = Get-NapPolicy -Row $row
         if ([string]$policy.Tier -eq "Deep") {
@@ -6913,6 +7242,15 @@ function Invoke-ApplyOnce {
                 "Disabled"
             }
             $powerStatus = Convert-Win32Result ([BackgroundNapNative]::SetPowerThrottling([int]$p.Id, $useEcoQos, $ignoreTimerResolution, $false))
+        }
+
+        $observedForegroundPid = [BackgroundNapNative]::GetForegroundPid()
+        if (-not $liveForegroundContext -or [int]$liveForegroundContext.Pid -ne [int]$observedForegroundPid) {
+            $liveForegroundContext = Get-LiveForegroundProtectionContext
+        }
+        if (Test-LiveForegroundProtected -Context $liveForegroundContext -Process $p) {
+            if (-not $PreviewMode) { $null = Restore-ProcessRuntimeState -Process $p -Item $row -StatePathToUse $state -FallbackIfNapped:$true }
+            continue
         }
 
         $affinityStatus = "Disabled"
@@ -6968,6 +7306,14 @@ function Invoke-ApplyOnce {
 
         if ($desktopGuarded) {
             $trimThreshold = [math]::Max($trimThreshold, [math]::Max($desktopGuardTrimFloorMB, ([double]$row.WorkingSetMB + 1.0)))
+        }
+        $observedForegroundPid = [BackgroundNapNative]::GetForegroundPid()
+        if (-not $liveForegroundContext -or [int]$liveForegroundContext.Pid -ne [int]$observedForegroundPid) {
+            $liveForegroundContext = Get-LiveForegroundProtectionContext
+        }
+        if (Test-LiveForegroundProtected -Context $liveForegroundContext -Process $p) {
+            if (-not $PreviewMode) { $null = Restore-ProcessRuntimeState -Process $p -Item $row -StatePathToUse $state -FallbackIfNapped:$true }
+            continue
         }
         $trimStatus = "SkippedBelowThreshold"
         if ($trimWorkingSet -and $row.WorkingSetMB -ge $trimThreshold) {
@@ -7080,12 +7426,18 @@ function Invoke-ApplyOnce {
         Update-BehaviorProfiles -Rows $rows -Results $results
         Write-ContentionRadar -Rows $rows -Results $results
     }
-    Write-EngineHealthState -Rows $rows -Results $results
-    return $results
+        Write-EngineHealthState -Rows $rows -Results $results
+        return $results
+    } finally {
+        if ($enginePassLock) { $enginePassLock.Dispose() }
+    }
 }
 
 function Invoke-Restore {
-    if (-not $StatePath) {
+    $enginePassLock = $null
+    try {
+        $enginePassLock = Enter-ExclusiveFileLock -TargetPath $enginePassLockPath -TimeoutMs 30000
+        if (-not $StatePath) {
         $latest = Get-ChildItem -LiteralPath $outDir -Filter "background-nap-state-*.json" -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
@@ -7096,7 +7448,7 @@ function Invoke-Restore {
 
     $state = $null
     if ($StatePath -and (Test-Path -LiteralPath $StatePath)) {
-        $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+        $state = Read-StateObject -Path $StatePath
     }
 
     if (-not $state) {
@@ -7140,8 +7492,11 @@ function Invoke-Restore {
             StatePath = $StatePath
         }
     }
-    Write-RollbackAudit -ActionName "restore" -Results $restoreResults
-    return $restoreResults
+        Write-RollbackAudit -ActionName "restore" -Results $restoreResults
+        return $restoreResults
+    } finally {
+        if ($enginePassLock) { $enginePassLock.Dispose() }
+    }
 }
 
 function Invoke-ForegroundRestore {
@@ -7188,7 +7543,7 @@ function Invoke-ForegroundRestore {
         if ($latest) { $statePathToUse = $latest.FullName }
     }
     if ($statePathToUse -and (Test-Path -LiteralPath $statePathToUse)) {
-        try { $state = Get-Content -LiteralPath $statePathToUse -Raw | ConvertFrom-Json } catch { $state = $null }
+        try { $state = Read-StateObject -Path $statePathToUse } catch { $state = $null }
     }
 
     $item = Find-StateProcessItem -State $state -Process $p -Path $path
@@ -7221,7 +7576,7 @@ function Invoke-ForegroundRestore {
         }
     } catch {
         $treeLine = "{0} action=foreground-restore-tree status=error pid={1} process={2} error={3}" -f (Get-Date).ToString("s"), $p.Id, $p.ProcessName, ($_.Exception.Message -replace "\s+", " ")
-        Add-Content -LiteralPath $LogPath -Value $treeLine -Encoding UTF8
+        [void](Write-OperationalLogLine -Line $treeLine)
     }
 
     if ($smartAutoProtect) {
@@ -7233,7 +7588,7 @@ function Invoke-ForegroundRestore {
     }
 
     $line = "{0} action=foreground-restore pid={1} process={2} status={3} tree={4} priority={5} io={6}" -f (Get-Date).ToString("s"), $p.Id, $p.ProcessName, ([string]$mainRestore.Status), $treeRestoreResults.Count, ([string]$mainRestore.PriorityRestore), ([string]$mainRestore.IoPriority)
-    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    [void](Write-OperationalLogLine -Line $line)
     if ($smartLearning) {
         Add-LearningWake -Process $p -Path $path
         $wakeProfile = $null
@@ -7241,14 +7596,14 @@ function Invoke-ForegroundRestore {
         if ($wakeKey -and $script:learningMap.ContainsKey($wakeKey)) { $wakeProfile = $script:learningMap[$wakeKey] }
         $wakeCount = if ($wakeProfile) { [int]$wakeProfile.WakeCount } else { 0 }
         $learnLine = "{0} action=learning event=wake process={1} wakes={2} fastWake={3}" -f (Get-Date).ToString("s"), $p.ProcessName, $wakeCount, ([string]($wakeCount -ge $learningFastWakeThreshold)).ToLowerInvariant()
-        Add-Content -LiteralPath $LogPath -Value $learnLine -Encoding UTF8
+        [void](Write-OperationalLogLine -Line $learnLine)
     }
     if ($behaviorEngine) {
         Add-BehaviorWake -Process $p -Path $path
         $behaviorWakeProfile = Get-BehaviorProfile -ProcessName $p.ProcessName -Path $path
         if ($behaviorWakeProfile) {
             $behaviorLine = "{0} action=behavior event=wake process={1} wakes={2} confidence={3} tier={4}" -f (Get-Date).ToString("s"), $p.ProcessName, ([int]$behaviorWakeProfile.WakeCount), ([int]$behaviorWakeProfile.Confidence), ([string]$behaviorWakeProfile.PreferredTier)
-            Add-Content -LiteralPath $LogPath -Value $behaviorLine -Encoding UTF8
+            [void](Write-OperationalLogLine -Line $behaviorLine)
         }
     }
 
@@ -7287,7 +7642,12 @@ switch ($Action) {
             $script:previewPassActive = $true
             $results = @(Invoke-ApplyOnce -SaveState:$false -PreviewMode:$true)
             Write-ApplySummaryLog -Results $results
-            Write-NapScore -Results $results -Path $previewPath -PreviewMode:$true
+            $script:previewOutputWriteActive = $true
+            try {
+                Write-NapScore -Results $results -Path $previewPath -PreviewMode:$true
+            } finally {
+                $script:previewOutputWriteActive = $false
+            }
             $script:previewPassActive = $false
             if (-not $Quiet) {
                 $results

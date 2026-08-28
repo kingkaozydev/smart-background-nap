@@ -1,3 +1,32 @@
+## 0.12.2 - 2026-08-28
+
+### Motor e concorrência
+- Serializa passes manuais, automáticos e do Browser Nap para impedir otimizações concorrentes e filas duplicadas em trocas rápidas de janela.
+- Revalida caminho, horário de início e primeiro plano imediatamente antes de alterar ou restaurar um processo, evitando agir sobre PID reutilizado ou sobre um app que acabou de ganhar foco.
+- Restringe a restauração rápida à árvore real do aplicativo em primeiro plano, em vez de acordar todos os processos de mesmo nome, e libera corretamente os handles usados nesse caminho.
+- Troca sinalizadores compartilhados do radar, restauração, automação local e aplicação reativa por gates atômicos entre a interface e as threads de trabalho.
+
+### Estado, logs e análise
+- Centraliza estados JSON em gravação atômica com lock entre processos, retry, flush durável, recuperação controlada e limpeza de temporários antigos.
+- Remove a gravação duplicada do estado do Session Agent e impede que estados transitórios recuperem backups antigos congelados.
+- Limita o log operacional e cada um dos três históricos a 8 MB, inclusive arquivos legados maiores, e lê apenas o final necessário sem carregar dezenas de megabytes a cada consulta.
+- Torna `Status` totalmente passivo e faz `Ver análise` atualizar somente seu snapshot dedicado, sem alterar aprendizado, proteções temporárias, QoS, diagnósticos ou processos.
+- Corrige a montagem do score da análise, a repetição do evento de inicialização do ShaderBoost e a retenção ilimitada de snapshots do motor e do Browser Nap.
+
+### Validação
+- Adiciona guards de regressão para I/O, identidade de processo, árvore de primeiro plano, modo somente leitura e proibição dos caminhos legados de escrita.
+- Adiciona smoke real do Windows PowerShell para `Status`, Browser Nap e `Ver análise` em diretório isolado.
+- Adiciona smoke .NET com 48 gravações concorrentes, rotação acima de 8 MB, leitura limitada do log e verificação de resíduos temporários.
+
+## 0.12.1 - 2026-08-27
+
+### Menu da bandeja
+- Faz o flyout abrir tanto no clique normal quanto no clique direito do ícone, mantendo o duplo clique para abrir o launcher.
+- Impede que a troca de foco entre a barra do Windows e a janela WPF feche o menu no mesmo instante em que ele é aberto.
+- Confirma a ativação pelo identificador nativo da janela, repete a ativação quando o primeiro foco é recusado e preserva o fechamento ao clicar fora depois da abertura.
+- Remove duas limpezas antigas que apagavam a inicialização moderna do tray depois de um reparo bem-sucedido quando a tarefa legada não existia.
+- Amplia o teste nativo para reproduzir a perda de foco inicial, exigir a recuperação do flyout e validar o fechamento externo em seguida.
+
 ## 0.12.0 - 2026-08-26
 
 ### Mica, Acrylic e transparência real

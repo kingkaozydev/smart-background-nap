@@ -32,6 +32,16 @@ function Assert-NotContains {
     }
 }
 
+function Assert-Matches {
+    param(
+        [string]$Pattern,
+        [string]$Message
+    )
+    if (-not [regex]::IsMatch($source, $Pattern)) {
+        throw $Message
+    }
+}
+
 function Assert-RuntimeContains {
     param(
         [string]$Needle,
@@ -52,7 +62,9 @@ function Assert-DashboardContains {
     }
 }
 
-Assert-Contains 'private const string AppVersion = "0.12.0"' "Launcher version was not bumped to 0.12.0."
+Assert-Contains 'private const string AppVersion = "0.12.2"' "Launcher version was not bumped to 0.12.2."
+Assert-Matches '(?s)MarkAdminSetupCompletedForCurrentVersion\(string source\).*?if \(IsTaskInstalled\(TrayTaskName\)\) \{ RemoveStartupRegistry\(\); \}' "Modern current-user startup must survive setup completion when the legacy tray task is absent."
+Assert-Matches '(?s)RunElevatedSetupIfNeeded\(\).*?if \(ArePrimaryScheduledTasksInstalled\(\).*?if \(IsTaskInstalled\(TrayTaskName\)\) \{ RemoveStartupRegistry\(\); \}' "Elevated setup readiness must not remove modern current-user startup."
 Assert-NotContains 'CreateDragOverlay()' "A native drag overlay must not intercept WebView controls."
 Assert-NotContains 'TitleDragOverlayWidth' "Hard-coded native drag surfaces must not return."
 Assert-Contains 'return new IntPtr(HtClient);' "The native frame must keep non-resize areas available to the WebView."

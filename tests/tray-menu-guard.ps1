@@ -29,7 +29,7 @@ function Assert-Matches {
 }
 
 Assert-Contains $launcher 'dashboardHost.ShowTrayFlyout(BuildTrayFlyoutModel()' "The production tray must open the WPF flyout."
-Assert-Contains $launcher 'if (e.Button == MouseButtons.Right) { ShowTrayFlyout(); }' "Right-click must open the dedicated tray flyout."
+Assert-Contains $launcher 'if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right) { ShowTrayFlyout(); }' "Left-click and right-click must both open the dedicated tray flyout."
 Assert-Matches $launcher '(?s)#if NET9_0_OR_GREATER\s+dashboardHost = new WpfDashboardHost.*?ShowTrayFlyout\(\);.*?#else\s+trayMenu = BuildMenu\(\);' "The ContextMenuStrip must remain outside the NET9 production path."
 Assert-Contains $launcher 'private SmartNapTrayFlyout trayFlyout;' "The WPF host must own exactly one flyout instance."
 Assert-Contains $launcher 'bool wasOpen = trayFlyout != null && trayFlyout.IsVisible;' "A second tray click must toggle the open flyout."
@@ -39,9 +39,12 @@ Assert-Contains $launcher 'uiContext.Post(delegate { run(); }, null);' "Tray com
 
 Assert-Contains $flyout 'private sealed class SmartNapTrayFlyout : System.Windows.Window' "The dedicated WPF tray window is missing."
 Assert-Contains $flyout 'Deactivated += delegate' "Clicking outside must close the flyout through window deactivation."
-Assert-Contains $flyout 'if (!IsActive) { CloseSafely(); }' "Deactivation must verify focus before closing."
+Assert-Contains $flyout 'OpeningFocusGraceMilliseconds = 260.0' "The flyout must survive the tray click focus transition."
+Assert-Contains $flyout 'ScheduleActivationRetry(OpeningFocusGraceMilliseconds - visibleMilliseconds);' "Premature deactivation must retry foreground activation."
+Assert-Contains $flyout 'if (closing || !IsVisible || IsActive) { return; }' "Deactivation must verify the current flyout state before closing."
 Assert-Contains $flyout 'System.Windows.Input.Key.Escape' "Escape must close the flyout."
 Assert-Contains $flyout 'SetForegroundWindow(hwnd);' "The popup must explicitly take foreground focus so outside-click detection works."
+Assert-Contains $flyout 'GetForegroundWindow() == hwnd' "Foreground activation must be verified against the native window handle."
 Assert-Contains $flyout 'ShowInTaskbar = false;' "The tray flyout must not create a taskbar button."
 Assert-Contains $flyout 'Topmost = true;' "The tray flyout must remain above the taskbar interaction that opened it."
 Assert-Contains $flyout 'ApplyThemeWindowFrame(hwnd, this.model.ThemeMode, true);' "The tray flyout must use the transient native Acrylic material path."
